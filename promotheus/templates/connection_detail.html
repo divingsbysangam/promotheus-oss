@@ -1,0 +1,93 @@
+{% set card = cards | selectattr('key', 'equalto', selected_account) | first %}
+{% set key = selected_setup_account | default(selected_account, true) %}
+{% set account = accounts.get(key) %}
+{% set provider_title = card.name if card is defined else account.name if account else selected_account %}
+{% set is_connected = key in mcp_connected %}
+{% set card_connected = card.connected if card is defined else is_connected %}
+{% set scope_current = mcp_scope_current | default({}) %}
+{% set needs_google_grant = key == 'google' and is_connected and not scope_current.get(selected_account, true) %}
+<div class="catalog-detail">
+  <a class="catalog-back" href="{{ url_for('index', tab='manage') if card_connected else url_for('index') }}">
+    <span aria-hidden="true">←</span>{{ 'Back to Manage' if card_connected else 'Back to Discover' }}
+  </a>
+  <section class="catalog-panel catalog-provider-panel" id="mcp-{{ selected_account }}" aria-labelledby="mcp-title-{{ selected_account }}">
+    <div class="catalog-provider-heading">
+      {% if card is defined %}{{ icon(card) }}{% endif %}
+      <div>
+        <h2 id="mcp-title-{{ selected_account }}">{{ provider_title }}</h2>
+        {% if card is defined and card.description %}<p>{{ card.description }}</p>{% endif %}
+      </div>
+      {% if card is defined and card.status %}<span class="catalog-detail-status {{ 'is-connected' if card.connected }}">{{ card.status }}</span>{% endif %}
+    </div>
+    {% if card is defined and card.setup_note %}<p class="catalog-setup-note">{{ card.setup_note }}</p>{% endif %}
+
+    {% if account and (card is not defined or not card.unavailable) %}
+      {% if is_connected %}
+        <div class="catalog-access">
+          <h3>Slack access</h3>
+          {% for service_id, service in services.items() if service.account == key and (selected_account == key or service_id == selected_account) %}
+            {% set can_enable = scope_current.get(service_id, true) %}
+            <div class="catalog-access-row">
+              <div><strong>{{ service.name }}</strong><small>{{ 'Permission required' if not can_enable else 'Enabled' if service_id in mcp_access else 'Paused' }}</small></div>
+              {% if can_enable %}
+                <form method="post" action="{{ url_for('mcp_access', service=service_id, action='pause' if service_id in mcp_access else 'allow') }}">
+                  <input type="hidden" name="csrf" value="{{ csrf }}">
+                  <input type="hidden" name="catalog_account" value="{{ selected_account or key }}">
+                  <button class="button" type="submit">{{ 'Pause' if service_id in mcp_access else 'Enable' }} {{ service.name }}</button>
+                </form>
+              {% elif service_id != selected_account %}
+                <a class="button" href="{{ url_for('index', tab='manage', account=service_id) }}">Set up {{ service.name }}</a>
+              {% endif %}
+            </div>
+          {% endfor %}
+        </div>
+      {% endif %}
+      {% if key == 'google' and google_setup_origin %}
+        <p class="catalog-setup-note">Use the registered Google Workspace address to {{ 'refresh permissions' if is_connected else 'connect' }}.</p>
+        <a class="button primary" href="{{ google_setup_origin }}{{ url_for('index', tab='manage', account=selected_account) }}">Open Google Workspace setup <span aria-hidden="true">↗</span></a>
+      {% else %}
+        <form class="editor catalog-credential-form" method="post" action="{{ url_for('mcp_update', account=key, action='connect') }}">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="catalog_account" value="{{ selected_account or key }}">
+          {% if key == 'google' and selected_account != key %}
+            <input type="hidden" name="service" value="{{ selected_account }}">
+          {% endif %}
+          {% if key == 'google' and not is_connected %}
+            <p>Create a Google personal-mode OAuth web client for Promotheus.</p>
+            {% if callback_uri %}<p>Add this redirect URI <code>{{ callback_uri }}</code></p>{% endif %}
+            <label for="google-client-id">Google OAuth client ID</label>
+            <input id="google-client-id" name="client_id" autocomplete="off" required>
+            <label for="google-client-secret">Google OAuth client secret</label>
+            <input id="google-client-secret" type="password" name="client_secret" autocomplete="off" required>
+          {% endif %}
+          {% if account.api_token_url %}
+            <label for="{{ key }}-api-token">
+              {% if key == 'googlephotos' %}Composio API key
+              {% else %}{{ provider_title }} {{ 'API token' if key == 'cora' else 'personal access token' if key == 'github' else 'API key' }}{% endif %}
+            </label>
+            <p id="api-token-help"><a href="{{ account.api_token_url }}">{{ 'Cora Settings → Agents' if key == 'cora' else 'Open Composio settings' if key == 'googlephotos' else 'Open ' ~ provider_title ~ ' settings' }}</a></p>
+            <input id="{{ key }}-api-token" type="password" name="api_token" autocomplete="off"
+                   aria-describedby="api-token-help" required>
+          {% endif %}
+          <button class="button primary" type="submit">
+            {% if needs_google_grant %}Grant access to {{ provider_title }}
+            {% elif key == 'googlephotos' %}Continue to Composio
+            {% else %}{{ 'Reconnect' if is_connected else ('Connect' if account.api_token_url else 'Sign in to') }} {{ provider_title }}{% endif %}
+          </button>
+        </form>
+      {% endif %}
+      {% if is_connected and selected_account == key %}
+        <form class="catalog-disconnect" method="post" action="{{ url_for('mcp_update', account=key, action='disconnect') }}">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="catalog_account" value="{{ selected_account or key }}">
+          <button class="button danger" type="submit">Disconnect {{ account.name }}</button>
+        </form>
+      {% elif is_connected %}
+        <a class="catalog-inline-link" href="{{ url_for('index', tab='manage', account=key) }}">Manage {{ account.name }} <span aria-hidden="true">↗</span></a>
+      {% endif %}
+    {% endif %}
+    {% if card is defined and card.docs_url %}
+      <a class="catalog-inline-link" href="{{ card.docs_url }}">{{ provider_title }} setup guide <span aria-hidden="true">↗</span></a>
+    {% endif %}
+  </section>
+</div>

@@ -1,0 +1,11 @@
+{% extends 'base.html' %}
+{% block title %}{{ 'Sign in with Google' if google_identity else 'Connect ' ~ provider }} · Promotheus{% endblock %}
+{% block content %}
+<main class="shell">
+  <h1>{{ 'Sign in with Google' if google_identity else 'Connect ' ~ provider }}</h1>
+  <p>{{ 'Continue to Google to verify your identity.' if google_identity else 'Continue to ' ~ provider ~ ' to sign in and approve access.' }}</p>
+  <a class="button primary" id="oauth-continue" href="{{ target }}" rel="noreferrer">Continue to {{ provider }}</a>
+  <p><a href="{{ url_for('index') }}">Back to Connections</a></p>
+</main>
+<script defer src="{{ url_for('static', filename='oauth-continue.js') }}"></script>
+{% endblock %}

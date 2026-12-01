@@ -1,0 +1,127 @@
+{% extends "base.html" %}
+{% macro icon(card) %}
+  <span class="catalog-mark {{ card.theme | default('mint', true) }}" aria-hidden="true">{{ card.monogram | default(card.name[:2], true) }}</span>
+{% endmacro %}
+{% macro provider_card(card) %}
+  <article class="catalog-card" data-catalog-card data-category="{{ card.category }}"
+           data-search="{{ card.name }} {{ card.category }} {{ card.description }} {{ card.search | default('') }}">
+    <div class="catalog-card-top">
+      {{ icon(card) }}
+      <a class="catalog-add" href="{{ url_for('index', tab='manage', account=card.key) }}"
+         aria-label="{{ ('View setup for ' if card.unavailable else 'Connect ') ~ card.name }}" title="{{ 'View setup' if card.unavailable else 'Connect' }}">
+        <span aria-hidden="true">+</span>
+      </a>
+    </div>
+    <h3>{{ card.name }}</h3>
+    <p>{{ card.description }}</p>
+    <div class="catalog-card-meta">
+      <span>{{ card.category }}</span>
+      {% if card.unavailable %}<span class="catalog-needed">{{ card.status | default('Setup required', true) }}</span>
+      {% elif card.auth %}<span>{{ card.auth }}</span>{% endif %}
+    </div>
+  </article>
+{% endmacro %}
+{% macro connected_card(card) %}
+  <a class="catalog-connected-card" href="{{ url_for('index', tab='manage', account=card.key) }}"
+     aria-label="Manage {{ card.name }}" data-connected-card data-category="{{ card.category }}"
+     data-search="{{ card.name }} {{ card.category }} {{ card.description }} {{ card.search | default('') }}">
+    {{ icon(card) }}
+    <span><strong>{{ card.name }}</strong><small>{{ card.status | default('Connected', true) }}</small></span>
+    <span class="catalog-arrow" aria-hidden="true">↗</span>
+  </a>
+{% endmacro %}
+{% block head %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='catalog.css') }}">
+  <script defer src="{{ url_for('static', filename='catalog.js') }}"></script>
+{% endblock %}
+{% block body_class %}catalog-page{% endblock %}
+{% block skip_link %}<a class="catalog-skip" href="#connections-main">Skip to connections</a>{% endblock %}
+{% block content %}
+{% set active_view = 'manage' if selected or selected_account or mcp_connected is none else view | default('discover') %}
+{% set cards = catalog | default([]) %}
+{% set connected_cards = cards | selectattr('connected') | list %}
+{% set available_cards = cards | rejectattr('connected') | list %}
+<main class="shell catalog-main" id="connections-main">
+  <div class="catalog-banner">
+    <div class="catalog-intro">
+      <h1>Connections</h1>
+      <p>Connect apps and manage what Promotheus can use in Slack.</p>
+    </div>
+    {% if mcp_connected is not none %}
+      <a class="catalog-agent-status {{ 'is-on' if mcp_enabled }}" href="{{ url_for('index', tab='manage') }}#agent">
+        <span class="catalog-indicator" aria-hidden="true"></span>
+        <span>Slack agent {{ 'enabled' if mcp_enabled else 'paused' }}</span>
+        <span aria-hidden="true">↗</span>
+      </a>
+    {% endif %}
+  </div>
+  {% if mcp_connected is not none %}
+    <nav class="catalog-tabs" aria-label="Connections views">
+      <a href="{{ url_for('index') }}" {% if active_view == 'discover' %}aria-current="page"{% endif %}>Discover</a>
+      <a href="{{ url_for('index', tab='manage') }}" {% if active_view == 'manage' %}aria-current="page"{% endif %}>Manage</a>
+    </nav>
+  {% endif %}
+  <div class="catalog-content">
+    {% for category, message in get_flashed_messages(with_categories=true) %}
+      <p class="notice {{ category }}" role="{{ 'alert' if category == 'error' else 'status' }}">{{ message }}</p>
+    {% endfor %}
+    {% if google_setup and not selected_account and not selected %}
+      <section class="catalog-notice" aria-labelledby="google-sign-in-title">
+        <div>
+          <h2 id="google-sign-in-title">Dashboard sign-in</h2>
+          <p>Link your Google account to use it for future dashboard sign-ins.</p>
+        </div>
+        <form method="post" action="{{ url_for('google_sign_in') }}">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button class="button primary" type="submit">Set up Google sign-in</button>
+        </form>
+      </section>
+    {% endif %}
+
+    {% if mcp_connected is none or selected %}
+      {% include 'legacy_connections.html' %}
+    {% elif selected_account %}
+      {% include 'connection_detail.html' %}
+    {% elif active_view == 'manage' %}
+      {% include 'connection_management.html' %}
+    {% else %}
+      {% if connected_cards %}
+        <section class="catalog-section" data-connected-section aria-labelledby="connected-heading">
+          <div class="catalog-heading">
+            <h2 id="connected-heading">Connected <span data-connected-count>{{ connected_cards | length }}</span></h2>
+            <a href="{{ url_for('index', tab='manage') }}">Manage connections <span aria-hidden="true">↗</span></a>
+          </div>
+          <div class="catalog-connected">{% for card in connected_cards %}{{ connected_card(card) }}{% endfor %}</div>
+        </section>
+      {% endif %}
+      <section class="catalog-section" data-browse aria-labelledby="browse-heading">
+        <div class="catalog-heading">
+          <h2 id="browse-heading">Browse apps</h2>
+          <p data-catalog-count aria-live="polite">{{ available_cards | length }} available</p>
+        </div>
+        {% if cards %}
+          <div class="catalog-controls" data-catalog-controls hidden>
+            <label class="catalog-search">
+              <span class="catalog-search-icon" aria-hidden="true"></span>
+              <span class="catalog-visually-hidden">Search connections</span>
+              <input type="search" placeholder="Search connections" data-catalog-search>
+            </label>
+            <div class="catalog-filters" aria-label="Filter apps by category">
+              <button type="button" data-catalog-filter="" aria-pressed="true">All apps</button>
+              {% for category in cards | map(attribute='category') | unique | sort %}
+                <button type="button" data-catalog-filter="{{ category }}" aria-pressed="false">{{ category }}</button>
+              {% endfor %}
+            </div>
+          </div>
+          <div class="catalog-grid">{% for card in available_cards %}{{ provider_card(card) }}{% endfor %}</div>
+          <p class="catalog-empty" data-catalog-empty {% if available_cards %}hidden{% endif %}>
+            {{ 'No apps match your search.' if available_cards else 'All catalog apps are connected.' }}
+          </p>
+        {% else %}
+          <p class="catalog-empty">The catalog is unavailable.</p>
+        {% endif %}
+      </section>
+    {% endif %}
+  </div>
+</main>
+{% endblock %}

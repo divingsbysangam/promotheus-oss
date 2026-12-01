@@ -1,0 +1,52 @@
+services:
+  - type: web
+    name: promotheus
+    runtime: python
+    plan: starter
+    numInstances: 1
+    buildCommand: >-
+      uv sync --locked &&
+      curl -fsS --proto '=https' https://cora.computer/install -o .venv/cora-install.sh &&
+      CORA_VERSION=v1.0.2 CORA_INSTALL_DIR="$PWD/.venv/bin" bash .venv/cora-install.sh &&
+      rm .venv/cora-install.sh
+    startCommand: .venv/bin/python -m promotheus serve --host 0.0.0.0
+    healthCheckPath: /healthz
+    disk:
+      name: delivery-history
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.12"
+      - key: UV_VERSION
+        value: "0.6.12"
+      - key: STATE_DB
+        value: /var/data/state.sqlite3
+      - key: GOOGLE_TOKEN_FILE
+        value: /etc/secrets/google-token.json
+      - key: GOOGLE_CALENDAR_TOKEN_JSON
+        sync: false
+      - key: DASHBOARD_PASSWORD
+        sync: false
+      - key: CONNECTIONS_KEY
+        sync: false
+      - key: BRIEF_TIMEZONE
+        value: UTC
+      - key: BRIEF_TIME
+        value: "09:00"
+      - key: BRIEF_DAYS
+        value: mon,tue,wed,thu,fri,sat,sun
+      - key: BRIEF_CATCHUP_MINUTES
+        value: "60"
+      - key: SLACK_BOT_TOKEN
+        sync: false
+      - key: SLACK_APP_TOKEN
+        sync: false
+      - key: SLACK_USER_ID
+        sync: false
+      - key: TODOIST_API_TOKEN
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_RESEARCH_MODEL
+        value: gpt-5.4-mini

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Connections · Promotheus{% endblock %}</title>
+  <link rel="icon" type="image/png" href="{{ url_for('static', filename='promotheus-icon-small.png') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
+  {% block head %}{% endblock %}
+</head>
+<body class="{% block body_class %}{% endblock %}">
+  {% block skip_link %}{% endblock %}
+  <header class="site-head">
+    <div class="shell masthead">
+      <a class="brand" href="{{ url_for('index') }}"><img class="brand-mark" src="{{ url_for('static', filename='promotheus-icon-small.png') }}" width="36" height="36" alt="">Promotheus</a>
+      {% if g.owner %}
+        <nav class="site-nav" aria-label="Promotheus">
+          <a href="{{ url_for('index') }}" {% if request.endpoint == 'index' %}aria-current="page"{% endif %}>Connections</a>
+          <a href="{{ url_for('automations') }}" {% if request.endpoint == 'automations' %}aria-current="page"{% endif %}>Automations</a>
+        </nav>
+      {% endif %}
+      <div class="header-actions">
+        {% if g.owner %}
+          {% if request.endpoint in ('index', 'automations') %}
+            <a class="catalog-slack" href="{{ slack_workspace_url }}">
+              <span>Open in Slack</span><span aria-hidden="true">↗</span>
+            </a>
+          {% endif %}
+          <form method="post" action="{{ url_for('logout') }}">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <button class="text-button" type="submit">Sign out</button>
+          </form>
+        {% endif %}
+      </div>
+    </div>
+  </header>
+  {% block content %}{% endblock %}
+</body>
+</html>

@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Sign in · Promotheus{% endblock %}
+{% block content %}
+<main class="shell login">
+  <h1>Sign in</h1>
+  {% if error %}<p class="notice error" role="alert">{{ error }}</p>{% endif %}
+  {% for category, message in get_flashed_messages(with_categories=true) %}
+    <p class="notice {{ category }}" role="alert">{{ message }}</p>
+  {% endfor %}
+  {% if g.google_subject %}
+    <form class="editor" method="post" action="{{ url_for('google_sign_in') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="button primary" type="submit">Sign in with Google</button>
+    </form>
+  {% else %}
+    <p>Use your dashboard access key to manage Promotheus connections.</p>
+    <form class="editor" method="post">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label for="password">Dashboard access key</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      <button class="button primary" type="submit">Sign in</button>
+    </form>
+  {% endif %}
+</main>
+{% endblock %}

@@ -1,0 +1,48 @@
+<section class="catalog-section" aria-labelledby="manage-connected-title">
+  <div class="catalog-heading">
+    <h2 id="manage-connected-title">Connected apps</h2>
+    <a href="{{ url_for('index') }}#browse-heading">Browse apps <span aria-hidden="true">↗</span></a>
+  </div>
+  {% set connected_accounts = connected_cards | selectattr('key', 'in', mcp_connected) | list %}
+  {% if connected_accounts %}
+    <div class="catalog-connected">
+      {% for card in connected_accounts %}{{ connected_card(card) }}{% endfor %}
+    </div>
+  {% else %}
+    <p class="catalog-empty">Connect an app from Discover to manage its access here.</p>
+  {% endif %}
+</section>
+<section class="catalog-section" id="agent" aria-labelledby="agent-title">
+  <div class="catalog-heading"><h2 id="agent-title">Slack agent</h2></div>
+  <div class="catalog-panel">
+    {% if mcp_enabled %}
+      <p>Promotheus can use the apps you enable. Changes require your approval in Slack.</p>
+      <form method="post" action="{{ url_for('agent_access', action='pause') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button class="button" type="submit">Pause agent</button>
+      </form>
+    {% else %}
+      <form class="editor" method="post" action="{{ url_for('agent_access', action='enable') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <label><input type="checkbox" name="consent" value="yes" required>
+          Allow OpenAI to process my Promotheus DMs, recent replies in that thread, and relevant records
+          from apps I enable below, including file and page contents.</label>
+        <button class="button primary" type="submit">Enable agent</button>
+      </form>
+    {% endif %}
+  </div>
+</section>
+<section class="catalog-section" aria-labelledby="brief-sources-title">
+  <div class="catalog-heading"><h2 id="brief-sources-title">Morning brief sources</h2></div>
+  <div class="catalog-list">
+    {% for key, provider, state in rows if key in ('calendar', 'todoist') %}
+      <a class="catalog-list-link" href="{{ url_for('index', edit=key) }}#{{ key }}">
+        <strong>{{ provider.name }}</strong>
+        <span>{{ 'Connected' if state.connected else 'Not connected' }} <span aria-hidden="true">↗</span></span>
+      </a>
+    {% endfor %}
+  </div>
+  {% if not mcp_enabled %}
+    <a class="catalog-inline-link" href="{{ url_for('index', edit='notion') }}#notion">Manage the Notion lookup command <span aria-hidden="true">↗</span></a>
+  {% endif %}
+</section>

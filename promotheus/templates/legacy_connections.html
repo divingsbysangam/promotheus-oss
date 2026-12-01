@@ -1,0 +1,79 @@
+{% macro action_button(key, action, label, style="") %}
+  <form method="post" action="{{ url_for('update', provider=key, action=action) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="button {{ style }}" type="submit">{{ label }}</button>
+  </form>
+{% endmacro %}
+<div class="connection-list">
+  {% for key, provider, state in rows if mcp_connected is none or key == selected %}
+    <section class="connection" id="{{ key }}" aria-labelledby="{{ key }}-title">
+      <div class="connection-row">
+        <div class="provider">
+          <span class="provider-mark {{ key }}" aria-hidden="true">{{ provider.mark }}</span>
+          <div>
+            <h2 id="{{ key }}-title">{{ provider.name }}</h2>
+            <p>{{ state.account or provider.description }}</p>
+          </div>
+        </div>
+        <div class="connection-meta">
+          {% if state.connected %}
+            <span class="status {{ 'attention' if state.error else 'connected' }}">
+              {{ 'Needs attention' if state.error else 'Connected' }}
+            </span>
+            <span>{{ state.checked_at | local_time }}</span>
+          {% else %}
+            <span class="status">Not connected</span>
+          {% endif %}
+        </div>
+        <div class="connection-meta access">
+          <span>{{ provider.slack_use }}</span>
+          <span class="{{ 'access-on' if state.slack_enabled }}">
+            {{ 'Slack access on' if state.slack_enabled else 'Slack access off' }}
+          </span>
+        </div>
+        {% if selected != key %}
+          <a class="button {{ 'primary' if not state.connected }}" href="{{ url_for('index', edit=key) }}#{{ key }}"
+             aria-label="{{ ('Manage ' if state.connected else 'Connect ') ~ provider.name }}">
+            {{ 'Manage' if state.connected else 'Connect' }}
+          </a>
+        {% endif %}
+      </div>
+      {% if selected == key %}
+        <div class="connection-details">
+          {% if state.error %}<p class="notice error">{{ state.error }}</p>{% endif %}
+          {% if state.connected %}
+            <div class="action-bar">
+              {{ action_button(key, 'test', 'Test connection') }}
+              {{ action_button(key, 'pause' if state.slack_enabled else 'allow',
+                               'Pause Slack access' if state.slack_enabled else 'Allow Slack access') }}
+              {{ action_button(key, 'disconnect', 'Disconnect', 'danger') }}
+            </div>
+          {% endif %}
+          <form class="editor" method="post" action="{{ url_for('update', provider=key, action='connect') }}"
+                {% if key == 'calendar' %}enctype="multipart/form-data"{% endif %}>
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            {% if key == 'calendar' %}
+              <label for="credential">Authorized Google token JSON</label>
+              <p id="credential-help">Use the token file created when you authorized Calendar.</p>
+              <input id="credential" name="credential" type="file" accept=".json,application/json"
+                     aria-describedby="credential-help" required>
+            {% else %}
+              <label for="credential">{{ 'Todoist API token' if key == 'todoist' else 'Notion integration token' }}</label>
+              <p id="credential-help">
+                {% if key == 'notion' %}Create a read-only integration and share the pages you want it to find.
+                {% else %}Copy your API token from Todoist’s developer settings.{% endif %}
+                <a href="{{ provider.setup_url }}">Open {{ provider.name }} settings</a>
+              </p>
+              <input id="credential" name="credential" type="password" autocomplete="off"
+                     aria-describedby="credential-help" required>
+            {% endif %}
+            <div class="action-bar">
+              <button class="button primary" type="submit">{{ 'Reconnect' if state.connected else 'Save connection' }}</button>
+              <a class="button plain" href="{{ url_for('index', tab='manage') }}">Close</a>
+            </div>
+          </form>
+        </div>
+      {% endif %}
+    </section>
+  {% endfor %}
+</div>

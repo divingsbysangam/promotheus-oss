@@ -1,0 +1,18 @@
+[project]
+name = "promotheus"
+version = "0.1.0"
+description = "A self-hosted personal Slack agent with daily briefs and MCP connections"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "cryptography>=45",
+    "flask>=3.1,<4",
+    "google-auth-oauthlib>=1.2,<2",
+    "openai-agents==0.26.1",
+    "python-dotenv>=1,<2",
+    "requests>=2.32,<3",
+    "slack-bolt>=1.23,<2",
+    "tzdata",
+    "waitress>=3,<4",
+]
