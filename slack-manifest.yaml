@@ -16,6 +16,8 @@ oauth_config:
     bot:
       - assistant:write
       - chat:write
+      - channels:read
+      - groups:read
       - im:history
       - im:write
 settings:

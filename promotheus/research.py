@@ -2,6 +2,7 @@ from urllib.parse import urlsplit
 
 from .config import Settings
 from .openai_api import create_response, output_text_parts
+from .render_openai import openai_bearer
 from .slack_text import escape_text
 from .sources import SourceUnavailable
 
@@ -51,7 +52,7 @@ def research_answer(settings: Settings, question: str) -> str:
     if not question.strip() or len(question) > MAX_QUESTION_LENGTH:
         raise SourceUnavailable(f"Send a research question of up to {MAX_QUESTION_LENGTH:,} characters.")
 
-    result = create_response(settings.openai_api_key, {
+    result = create_response(openai_bearer(settings), {
         "model": settings.openai_research_model,
         "instructions": (
             "Research the user's question using public web sources. Answer directly in plain text "

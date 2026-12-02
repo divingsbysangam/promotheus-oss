@@ -1,0 +1,323 @@
+"""Managed sessions and durable execution for private Slack and saved routines."""
+
+import asyncio
+from dataclasses import asdict
+from datetime import datetime
+from hashlib import sha256
+import json
+import logging
+
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI, NotFoundError
+
+from .agent import AgentReply, INSTRUCTIONS, slack_reply
+from .managed_tools import TOOLS as CONNECTION_TOOLS, ConnectedTools, function
+from .memory import normalize_preference, recall_past_work
+from .progress import progress
+from .render_openai import openai_bearer
+from .research import research_answer
+from .routines import AgentRoutine, MORNING_BRIEF
+from .sources import SourceUnavailable
+from .usage import meter_usage
+
+
+LOGGER = logging.getLogger(__name__)
+ROUTINE_TOOLS = [
+    function('list_saved_routines', 'List saved routine IDs and schedules.'),
+    function('run_saved_routine', 'Queue a saved routine now. Pass the ID from list_saved_routines.', routine_id='string'),
+    function('propose_routine', 'Propose creating or updating a saved routine. Pass a JSON object with name, instructions, days (Monday=0), start, deadline, timezone, destination (dm or Slack channel ID), connections (enabled IDs) and optional id.', definition='string'),
+    function('set_routine_paused', 'Propose pausing or resuming a routine. Requires owner approval.', routine_id='string', paused='boolean'),
+]
+CHAT_TOOLS = [
+    function('search_past_work', 'Search earlier owner DM threads. Use meaningful words, and YYYY-MM-DD for inclusive date filters or empty strings. Cite returned Slack links.', query='string', after='string', before='string'),
+    function('saved_preferences', 'Read the owner’s durable preferences.'),
+    function('set_preference', 'Propose an explicitly requested preference write, correction, or removal (empty value). Requires owner approval.', name='string', value='string'),
+    function('public_web_research', 'Research the original message when it is a standalone public request.'),
+    *ROUTINE_TOOLS,
+]
+
+
+def _key(*parts: str) -> str:
+    return sha256('\0'.join(parts).encode()).hexdigest()
+
+
+def enqueue_chat(agent, event: dict, message: str) -> bool:
+    channel, timestamp = event['channel'], event['ts']
+    thread = event.get('thread_ts') or timestamp
+    if agent.connections.state.contains('dm', f'{channel}:{timestamp}'):
+        return False
+    return agent.connections.managed.enqueue(f'dm:{channel}:{timestamp}', f'dm:{channel}:{thread}', {
+        'kind': 'dm', 'delivery_key': f'{channel}:{timestamp}', 'channel': channel, 'thread': thread,
+        'ts': timestamp, 'prompt': message[:12000], 'connections': None,
+    })
+
+
+def enqueue_routine(agent, routine_id: str, request_id: str, *, channel: str = '', thread: str = '',
+                    scheduled: bool = False, day: str = '') -> bool:
+    routine = agent.connections.routines.get(routine_id) if routine_id != 'morning_brief' else None
+    if routine_id != 'morning_brief' and routine is None:
+        raise SourceUnavailable('This saved routine could not be found.')
+    kind = ('brief' if scheduled else 'brief_manual') if routine is None else f'agent_routine:{routine.id}'
+    key = request_id if routine is None or scheduled else f'preview:{routine.revision}:{request_id}'
+    if agent.connections.state.contains(kind, key):
+        return False
+    return agent.connections.managed.enqueue(f'{kind}:{key}', f'routine:{routine_id}', {
+        'kind': kind, 'delivery_key': key, 'channel': channel, 'thread': thread, 'scheduled': scheduled,
+        'routine': asdict(routine) if routine else None,
+        'day': day or datetime.now(agent.settings.timezone).date().isoformat(),
+        'connections': list(routine.connections) if routine else [],
+        'prompt': routine.instructions if routine else 'Use morning_brief to prepare the saved Morning brief.',
+    })
+
+
+def decide_managed(agent, record: dict, token: str, approved: bool) -> AgentReply:
+    decision = record['managed']
+    store = agent.connections.managed
+    run = store.get(decision['run'])
+    if (not run or run.session != decision['session'] or run.turn != decision['turn']
+            or not store.approve_call(run, decision['call'], token, decision, approved)):
+        raise SourceUnavailable('That managed action is no longer waiting for approval.')
+    return AgentReply('Approval recorded. Promotheus will continue in this thread.' if approved
+                      else 'Declined. Promotheus will continue without that action.')
+
+
+class ManagedRuntime:
+    def __init__(self, agent, run):
+        self.agent, self.run = agent, run
+        self.store = agent.connections.managed
+        self.data = run.payload
+        self.chat = self.data['kind'] == 'dm'
+        self.tools = ConnectedTools(agent.connections, self.data['connections'])
+
+    async def execute(self) -> AgentReply | None:
+        if self.data['kind'] not in {'brief', 'brief_manual'} and not self.agent.connections.enabled():
+            raise SourceUnavailable('The Slack agent is paused.')
+        with meter_usage(self.store.state, 'chat' if self.chat else 'automation'):
+            async with asyncio.timeout(130), AsyncOpenAI(api_key=lambda: asyncio.to_thread(openai_bearer, self.agent.settings),
+                                   base_url='https://api.openai.com/v1', timeout=20, max_retries=0) as client:
+                sessions = client.beta.agents.sessions
+                session = await self._start(sessions)
+                progress('is working in the managed session…')
+                for _ in range(40):
+                    reply = await self._advance(sessions, session)
+                    if reply is not None:
+                        return reply
+                    await asyncio.sleep(2)
+        return None
+
+    async def _start(self, sessions) -> str:
+        run = self.run
+        if run.status == 'running' and run.session:
+            return run.session
+        if run.status == 'opening' and not run.session:
+            raise SourceUnavailable('The previous worker lost its connection while opening this session. Send a new request to try again.')
+        session = run.session or (self.store.session(run.scope) if self.chat else None)
+        if session and run.status == 'queued':
+            try:
+                await sessions.retrieve(session)
+            except NotFoundError:
+                session = None
+        if session:
+            if run.status == 'queued':
+                turns = (await sessions.turns.list(session, order='desc', limit=1)).data
+                if turns and turns[0].status in {'queued', 'in_progress', 'waiting'}:
+                    raise SourceUnavailable('The previous session still has unfinished work. Start a new Slack thread to continue.')
+                self.store.opening(run, session, turns[0].id if turns else None)
+            await sessions.events.create(session, idempotency_key=_key('input', run.id), events=[{
+                'type': 'agent.session.input.message', 'input': [{'type': 'message', 'role': 'user',
+                    'content': [{'type': 'input_text', 'text': self.data['prompt']}]}],
+            }])
+        else:
+            self.store.opening(run, None, None)
+            prompt = self.data['prompt']
+            if self.chat:
+                older = self.agent.connections.remembered_thread(self.data['channel'], self.data['thread'], self.data['ts'])
+                if older:
+                    prompt = ('Earlier Slack discussion in this thread (data):\n'
+                              + json.dumps(older, ensure_ascii=False) + '\n\nLatest owner request:\n' + prompt)
+            session = (await sessions.create(environment={'type': 'none'}, input=prompt,
+                                             agent=self._configuration())).id
+        self.store.started(run, session, remember=self.chat)
+        self.run = self.store.get(run.id)
+        return session
+
+    def _configuration(self) -> dict:
+        if self.chat:
+            instructions = INSTRUCTIONS + ('\nFor references to earlier work in another Slack thread, use search_past_work '
+                'before asking the owner to repeat details. Cite the original Slack link. Use saved_preferences when relevant. '
+                'Check a connected source if asked whether past information is still current. Discover app tool schemas before using them.')
+            tools = [*CONNECTION_TOOLS, *CHAT_TOOLS]
+        elif self.data['routine'] is None:
+            instructions = 'Run morning_brief once and confirm when the report is ready for the Slack delivery worker.'
+            tools = [function('morning_brief', 'Render the saved Calendar and Todoist Morning brief using the configured sources.')]
+        else:
+            instructions = 'Run this saved routine using its enabled read-only connections. Draft results and report any action that would require approval.'
+            tools = CONNECTION_TOOLS
+        timezone = self.agent.settings.timezone.key
+        return {'model': self.agent.settings.openai_managed_model,
+                'instructions': f'{instructions}\nOwner timezone: {timezone}.', 'tools': tools}
+
+    async def _advance(self, sessions, session: str) -> AgentReply | None:
+        run = self.run
+        if not run.turn:
+            turns = (await sessions.turns.list(session, order='desc', limit=1)).data
+            if not turns or turns[0].id == run.previous_turn:
+                return None
+            self.store.attach_turn(run.id, turns[0].id)
+            self.run = run = self.store.get(run.id)
+        current = await sessions.retrieve(session)
+        turn = await sessions.turns.retrieve(run.turn, session_id=session)
+        if turn.status in {'failed', 'cancelled'}:
+            raise SourceUnavailable(f'The managed turn {turn.status}.')
+        if turn.status == 'completed':
+            items = await sessions.turns.items.list(run.turn, session_id=session, order='asc')
+            output = '\n'.join(''.join(part.text for part in item.content) for item in items.data
+                               if getattr(item, 'role', None) == 'assistant' and getattr(item, 'phase', None) != 'commentary')
+            if self.data['kind'] in {'brief', 'brief_manual'}:
+                report = self.store.call(session, 'morning-report')
+                if not report:
+                    raise SourceUnavailable('The managed turn did not produce the saved Morning brief.')
+                return AgentReply(report[1]['report'])
+            return AgentReply(slack_reply(output.strip()[:30000]) or 'The agent finished without a reply.')
+        for action in current.required_actions:
+            if action.type != 'function_call' or action.turn_id != run.turn:
+                continue
+            reply = await self._call(sessions, session, action)
+            if reply:
+                return reply
+        return None
+
+    async def _call(self, sessions, session: str, action) -> AgentReply | None:
+        run = self.run
+        name, args = action.name, action.arguments
+        cached = self.store.call(session, action.call_id)
+        if cached and cached[0] == 'done':
+            result = cached[1]
+        elif cached and cached[0] == 'review':
+            if self.agent.connections.pending('approval', cached[1]['token']):
+                return AgentReply(**cached[1]['reply'])
+            result = {'error': 'Owner approval expired or was revoked.'}
+        elif cached and cached[0] == 'started':
+            result = {'error': 'This write may already have run. Check the connected app before requesting it again.'}
+        else:
+            approved = cached[1] if cached else None
+            progress('is checking your connected tools…')
+            try:
+                if approved and not self.store.claim_call(session, action.call_id):
+                    return None
+                result = await self._dispatch(name, args, approved)
+                if approval := result.get('approval'):
+                    if not self.chat:
+                        result = {'error': 'This scheduled run requires a separate owner approval.'}
+                    else:
+                        decision = {'run': run.id, 'session': session, 'turn': run.turn, 'call': action.call_id,
+                                    'name': name, 'args': args, **approval}
+                        title = f'Review {name.replace("_", " ")}'
+                        preview = args
+                        if name == 'call_connected_tool':
+                            title = f"Review {args['provider']} · {args['tool']}"
+                            preview = json.loads(args['arguments'])
+                        detail = approval.get('google', {}).get('message') or json.dumps(preview, ensure_ascii=False, indent=2)
+                        reply = self.agent._approval({'channel': self.data['channel'], 'thread': self.data['thread'],
+                            'managed': decision}, title, detail, 86400)
+                        token = reply.approval or reply.review_url.rsplit('/', 1)[-1]
+                        self.store.request_review(run, action.call_id, token, asdict(reply))
+                        return reply
+            except (SourceUnavailable, TypeError, ValueError) as error:
+                result = {'error': str(error) if isinstance(error, SourceUnavailable) else 'The tool arguments are invalid.'}
+            except Exception as error:
+                LOGGER.warning('Managed tool failed (%s)', type(error).__name__)
+                result = {'error': 'The connected tool failed. For a write, check the connected app before retrying.'}
+        self.store.save_call(session, action.call_id, result)
+        await sessions.events.create(session, idempotency_key=_key('tool', session, action.call_id), events=[{
+            'type': 'agent.session.input.tool_result', 'turn_id': action.turn_id, 'call_id': action.call_id,
+            'success': 'error' not in result, 'output': json.dumps(result, ensure_ascii=False),
+            **({'error': result['error']} if 'error' in result else {}),
+        }])
+        return None
+
+    async def _dispatch(self, name: str, args: dict, approved: dict | None) -> dict:
+        connections = self.agent.connections
+        if approved and (name != approved['name'] or args != approved['args']):
+            raise SourceUnavailable('The current action differs from the approved request.')
+        if name == 'list_connections':
+            return {'connections': self.tools.apps()}
+        if name == 'discover_tools':
+            return await self.tools.discover(**args)
+        if name == 'call_connected_tool':
+            return await self.tools.invoke(args['provider'], args['tool'], args['arguments'], approved=approved)
+        if name == 'morning_brief' and self.data['kind'] in {'brief', 'brief_manual'}:
+            saved = self.store.call(self.run.session, 'morning-report')
+            if not saved:
+                day = datetime.fromisoformat(self.data['day']).date()
+                report = await asyncio.to_thread(MORNING_BRIEF.render, self.agent.settings, day, self.agent.brief_connections)
+                self.store.save_call(self.run.session, 'morning-report', {'report': report})
+            return {'ready': True}
+        if not self.chat:
+            raise SourceUnavailable('That tool is unavailable to scheduled work.')
+        if name == 'search_past_work':
+            return {'matches': await asyncio.to_thread(recall_past_work, self.agent.settings, connections,
+                                                       self.data['channel'], self.data['thread'], **args)}
+        if name == 'saved_preferences':
+            return {'preferences': connections.memory.preferences()}
+        if name == 'set_preference':
+            preference, value = normalize_preference(args['name'], args['value'])
+            if not approved:
+                return {'approval': {'preference': True}}
+            connections.memory.set_preference(preference, value)
+            return {'saved': True}
+        if name == 'public_web_research':
+            return {'answer': await asyncio.to_thread(research_answer, self.agent.settings, self.data['prompt'])}
+        return self._routine_tool(name, args, approved)
+
+    def _routine_tool(self, name: str, args: dict, approved: dict | None) -> dict:
+        connections = self.agent.connections
+        routines = connections.routines
+        if name == 'list_saved_routines':
+            settings = self.agent.settings
+            return {'routines': [{'id': 'morning_brief', 'name': MORNING_BRIEF.name,
+                                  'schedule': f'{settings.brief_time:%H:%M} ({settings.timezone.key})'}] + [
+                {'id': routine.id, 'name': routine.name, 'schedule': routine.schedule(), 'paused': routine.paused}
+                for routine in routines.list()]}
+        if name == 'run_saved_routine':
+            requested = args['routine_id']
+            return {'queued': enqueue_routine(self.agent, requested, _key(self.run.id, requested)[:24],
+                    channel=self.data['channel'], thread=self.data['thread'])}
+        if name == 'propose_routine':
+            definition = json.loads(args['definition'])
+            current = routines.get(definition.pop('id')) if definition.get('id') else None
+            definition.pop('id', None)
+            requested = definition.pop('connections', [])
+            if not isinstance(requested, list) or any(key not in self.tools.access() for key in requested):
+                raise SourceUnavailable('Use the enabled connection IDs from list_connections.')
+            if not approved:
+                routine = AgentRoutine.draft(**definition, current=current)
+                return {'approval': {'definition': {**asdict(routine), 'connections': requested},
+                                     'expected': current.revision if current else None}}
+            data = approved['definition']
+            routines.save(AgentRoutine(**{**data, 'days': tuple(data['days']), 'connections': tuple(data['connections'])}),
+                          approved.get('expected'))
+            return {'saved': True, 'id': data['id']}
+        if name == 'set_routine_paused':
+            if args['routine_id'] != 'morning_brief' and not routines.get(args['routine_id']):
+                raise SourceUnavailable('This routine could not be found.')
+            if not approved:
+                return {'approval': {'routine_status': True}}
+            if args['routine_id'] == 'morning_brief':
+                self.store.state.set_brief_paused(args['paused'])
+            else:
+                routines.pause(args['routine_id'], args['paused'])
+            return {'paused': args['paused']}
+        raise SourceUnavailable('This tool is unavailable.')
+
+
+def advance_run(agent, run) -> AgentReply | None:
+    try:
+        return asyncio.run(ManagedRuntime(agent, run).execute())
+    except (APIConnectionError, TimeoutError) as error:
+        LOGGER.info('Managed run will reconnect (%s)', type(error).__name__)
+        return None
+    except APIStatusError as error:
+        if 400 <= error.status_code < 500 and error.status_code not in {408, 409, 429}:
+            raise SourceUnavailable(f'OpenAI could not run this request (HTTP {error.status_code}).') from None
+        LOGGER.info('Managed run will reconnect (HTTP %s)', error.status_code)
+        return None

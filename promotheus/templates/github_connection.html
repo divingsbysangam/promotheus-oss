@@ -1,0 +1,62 @@
+<section class="catalog-access" aria-labelledby="github-sign-in-heading">
+  <h3 id="github-sign-in-heading">Promotheus GitHub App</h3>
+  {% if github.notice %}<p class="catalog-setup-note">{{ github.notice }}</p>{% endif %}
+  {% set setup_origin = github.origin or github_origin %}
+  {% if setup_origin and setup_origin != g.dashboard_origin %}
+    <a class="button primary" href="{{ setup_origin }}{{ url_for('index', tab='manage', account='github') }}">Open GitHub setup</a>
+  {% elif not github.registered %}
+    <p>Confirm the one-time app registration, then choose your repository access on GitHub.</p>
+    <form class="editor catalog-credential-form" method="post" action="{{ url_for('github_register') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <details>
+        <summary>Set up for a GitHub organization</summary>
+        <label for="github-org">Organization name</label>
+        <input id="github-org" name="organization" autocomplete="off" maxlength="39">
+        <p>Leave this blank for your personal GitHub account.</p>
+      </details>
+      <button class="button primary" type="submit">Install Promotheus on GitHub</button>
+    </form>
+  {% else %}
+    {% if github.login %}
+      <p>Signed in as <strong>{{ github.login }}</strong>.
+        {% if github.repository_selection == 'all' %}<strong>All repositories</strong> is enabled on GitHub.
+        {% else %}Repository access is set on GitHub.{% endif %}
+      </p>
+      <details open>
+        <summary>{{ github.repositories | length }} repositories at last sync</summary>
+        <ul>{% for repository in github.repositories %}<li><code>{{ repository }}</code></li>{% endfor %}</ul>
+      </details>
+      {% for settings_url in github.settings %}
+        <a class="button" href="{{ settings_url }}" rel="noreferrer">Manage repositories on GitHub</a>
+      {% endfor %}
+      <form class="editor catalog-credential-form" method="post" action="{{ url_for('github_repositories') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button class="button" type="submit">Refresh repository list</button>
+      </form>
+    {% elif request.args.get('github_finish') == '1' or github.stage in (
+      'Awaiting GitHub authorization', 'Verifying repository access', 'Verifying tools', 'Action needed') %}
+      <p>If you have installed Promotheus and granted repository access on GitHub, sign in to verify the connection.</p>
+      <form class="editor catalog-credential-form" method="post" action="{{ url_for('github_sign_in') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button class="button primary" type="submit">Finish GitHub sign-in</button>
+      </form>
+      <form class="editor catalog-credential-form" method="post" action="{{ url_for('github_install') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button class="button" type="submit">Review GitHub installation</button>
+      </form>
+    {% else %}
+      <p>Choose repository access on GitHub, then authorize Promotheus.</p>
+      <form class="editor catalog-credential-form" method="post" action="{{ url_for('github_install') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button class="button primary" type="submit">Install Promotheus on GitHub</button>
+      </form>
+    {% endif %}
+    <details>
+      <summary>{{ 'Reconnect GitHub' if github.login else 'Already installed on GitHub?' }}</summary>
+      <form class="editor catalog-credential-form" method="post" action="{{ url_for('github_sign_in') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button class="button" type="submit">Sign in with GitHub</button>
+      </form>
+    </details>
+  {% endif %}
+</section>

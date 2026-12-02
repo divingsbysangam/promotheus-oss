@@ -1,0 +1,14 @@
+{% extends 'base.html' %}
+{% block title %}Register a GitHub App · Promotheus{% endblock %}
+{% block content %}
+<main class="shell">
+  <h1>Register a private GitHub App</h1>
+  <p>GitHub will ask you to create the app in your account. You can select its repositories after registration.</p>
+  <form method="post" id="oauth-continue" action="{{ action }}">
+    <input type="hidden" name="manifest" value="{{ manifest | tojson | forceescape }}">
+    <button class="button primary" type="submit">Continue to GitHub</button>
+  </form>
+  <p><a href="{{ url_for('index', tab='manage', account='github') }}">Back to GitHub connection</a></p>
+</main>
+<script defer src="{{ url_for('static', filename='oauth-continue.js') }}"></script>
+{% endblock %}

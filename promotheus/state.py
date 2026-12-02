@@ -18,6 +18,41 @@ class State:
                     PRIMARY KEY (kind, delivery_key)
                 );
                 CREATE TABLE IF NOT EXISTS paused_automations (routine TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS managed_pilot (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    channel TEXT NOT NULL, thread TEXT NOT NULL, session_id TEXT
+                );
+                CREATE TABLE IF NOT EXISTS agent_routines (
+                    id TEXT PRIMARY KEY, revision TEXT NOT NULL, definition BLOB NOT NULL,
+                    paused INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS deliveries_usage_time ON deliveries(updated_at);
+                CREATE TABLE IF NOT EXISTS usage_coverage (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                INSERT OR IGNORE INTO usage_coverage (id) VALUES (1);
+                CREATE TABLE IF NOT EXISTS usage_openai (
+                    id INTEGER PRIMARY KEY,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    category TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    input_tokens INTEGER,
+                    cached_tokens INTEGER,
+                    output_tokens INTEGER,
+                    search_calls INTEGER NOT NULL,
+                    cost_nanos INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS usage_openai_time ON usage_openai(created_at);
+                CREATE TABLE IF NOT EXISTS usage_connections (
+                    id INTEGER PRIMARY KEY,
+                    started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    provider TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'started'
+                );
+                CREATE INDEX IF NOT EXISTS usage_connections_time ON usage_connections(started_at);
             """)
 
     @contextmanager
@@ -36,6 +71,24 @@ class State:
             ).fetchone()
         return row is not None
 
+    def managed_pilot(self) -> tuple[str, str, str | None] | None:
+        with self.connect() as db:
+            return db.execute('SELECT channel, thread, session_id FROM managed_pilot WHERE id = 1').fetchone()
+
+    def reserve_managed_pilot(self, channel: str, thread: str) -> bool:
+        with self.connect() as db:
+            return db.execute('INSERT OR IGNORE INTO managed_pilot VALUES (1, ?, ?, NULL)',
+                              (channel, thread)).rowcount == 1
+
+    def save_managed_session(self, channel: str, thread: str, session: str) -> None:
+        with self.connect() as db:
+            db.execute('UPDATE managed_pilot SET session_id = ? WHERE channel = ? AND thread = ?',
+                       (session, channel, thread))
+
+    def clear_managed_pilot(self, channel: str, thread: str) -> None:
+        with self.connect() as db:
+            db.execute('DELETE FROM managed_pilot WHERE channel = ? AND thread = ?', (channel, thread))
+
     def reserve(self, kind: str, delivery_key: str) -> bool:
         with self.connect() as db:
             inserted = db.execute(
@@ -43,6 +96,12 @@ class State:
                 (kind, delivery_key),
             ).rowcount
         return inserted == 1
+
+    def delivery_status(self, kind: str, delivery_key: str) -> str | None:
+        with self.connect() as db:
+            row = db.execute('SELECT status FROM deliveries WHERE kind=? AND delivery_key=?',
+                             (kind, delivery_key)).fetchone()
+        return row[0] if row else None
 
     def brief_paused(self) -> bool:
         with self.connect() as db:

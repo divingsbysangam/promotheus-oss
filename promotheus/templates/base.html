@@ -8,32 +8,46 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
   {% block head %}{% endblock %}
 </head>
-<body class="{% block body_class %}{% endblock %}">
+{% macro ui_icon(name) %}<span class="ui-icon" aria-hidden="true">{{ name }}</span>{% endmacro %}
+{% macro provider_icon(key) %}
+  {% if key in provider_logos %}
+    <img class="provider-logo" src="{{ url_for('static', filename=provider_logos[key]) }}"
+         width="34" height="34" alt="">
+  {% else %}
+    <span class="catalog-mark" aria-hidden="true">{{ ui_icon('hub') }}</span>
+  {% endif %}
+{% endmacro %}
+{% set endpoint = request.endpoint or '' %}
+{% set active_navigation = 'automations' if endpoint in ('automations', 'edit_routine') else 'usage' if endpoint in ('usage_dashboard', 'managed_runs') else 'memory' if endpoint == 'personal_memory' else 'connections' %}
+<body class="{% if g.owner %}has-dashboard-nav {% endif %}{% block body_class %}{% endblock %}">
   {% block skip_link %}{% endblock %}
   <header class="site-head">
-    <div class="shell masthead">
-      <a class="brand" href="{{ url_for('index') }}"><img class="brand-mark" src="{{ url_for('static', filename='promotheus-icon-small.png') }}" width="36" height="36" alt="">Promotheus</a>
+    <div class="masthead">
+      <a class="brand" href="{{ url_for('index') }}">
+        <img class="brand-mark" src="{{ url_for('static', filename='promotheus-icon-small.png') }}" width="36" height="36" alt="">
+        <span>Promotheus{% if g.owner %}<small>Slack AI coworker</small>{% endif %}</span>
+      </a>
       {% if g.owner %}
         <nav class="site-nav" aria-label="Promotheus">
-          <a href="{{ url_for('index') }}" {% if request.endpoint == 'index' %}aria-current="page"{% endif %}>Connections</a>
-          <a href="{{ url_for('automations') }}" {% if request.endpoint == 'automations' %}aria-current="page"{% endif %}>Automations</a>
+          <a href="{{ url_for('index') }}" {% if active_navigation == 'connections' %}aria-current="page"{% endif %}>{{ ui_icon('hub') }}<span>Connections</span></a>
+          <a href="{{ url_for('automations') }}" {% if active_navigation == 'automations' %}aria-current="page"{% endif %}>{{ ui_icon('schedule') }}<span>Automations</span></a>
+          <a href="{{ url_for('usage_dashboard') }}" {% if active_navigation == 'usage' %}aria-current="page"{% endif %}>{{ ui_icon('analytics') }}<span>Usage</span></a>
+          {% if memory_available %}<a href="{{ url_for('personal_memory') }}" {% if active_navigation == 'memory' %}aria-current="page"{% endif %}>{{ ui_icon('lock') }}<span>Memory</span></a>{% endif %}
         </nav>
-      {% endif %}
-      <div class="header-actions">
-        {% if g.owner %}
-          {% if request.endpoint in ('index', 'automations') %}
-            <a class="catalog-slack" href="{{ slack_workspace_url }}">
-              <span>Open in Slack</span><span aria-hidden="true">↗</span>
-            </a>
-          {% endif %}
+        <div class="header-actions">
+          <a class="button slack-link" href="{{ slack_workspace_url }}">
+            {{ provider_icon('slack') }}<span>Open in Slack</span>{{ ui_icon('arrow_outward') }}
+          </a>
           <form method="post" action="{{ url_for('logout') }}">
             <input type="hidden" name="csrf" value="{{ csrf }}">
-            <button class="text-button" type="submit">Sign out</button>
+            <button class="text-button sign-out" type="submit" aria-label="Sign out" title="Sign out">{{ ui_icon('logout') }}<span>Sign out</span></button>
           </form>
-        {% endif %}
-      </div>
+        </div>
+      {% endif %}
     </div>
   </header>
-  {% block content %}{% endblock %}
+  <div class="dashboard-content">
+    {% block content %}{% endblock %}
+  </div>
 </body>
 </html>

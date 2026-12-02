@@ -1,0 +1,11 @@
+{% extends 'base.html' %}
+{% block title %}Install Promotheus on GitHub{% endblock %}
+{% block content %}
+<main class="shell">
+  <h1>Install Promotheus on GitHub</h1>
+  <p>Choose <strong>All repositories</strong> or <strong>Only select repositories</strong> on GitHub.</p>
+  <a class="button primary" id="oauth-continue" href="{{ target }}" rel="noreferrer">Install on GitHub</a>
+  <p><a href="{{ url_for('index', tab='manage', account='github') }}">Back to GitHub connection</a></p>
+</main>
+<script defer src="{{ url_for('static', filename='oauth-continue.js') }}"></script>
+{% endblock %}

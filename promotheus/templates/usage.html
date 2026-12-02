@@ -1,0 +1,152 @@
+{% extends "base.html" %}
+{% block title %}Usage · Promotheus{% endblock %}
+{% block head %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='catalog.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='usage.css') }}">
+{% endblock %}
+{% block body_class %}catalog-page{% endblock %}
+{% block skip_link %}<a class="catalog-skip" href="#usage-main">Skip to usage</a>{% endblock %}
+{% block content %}
+<main class="shell catalog-main usage-main" id="usage-main">
+  <header class="usage-header">
+    <div class="catalog-intro">
+      <h1>Usage</h1>
+      <p>Track Slack activity, tool calls, and estimated OpenAI spend.</p>
+    </div>
+    <nav class="usage-ranges" aria-label="Date range">
+      {% for days in periods %}
+      <a href="{{ url_for('usage_dashboard', view=view, days=days) }}" {% if report.days == days %}aria-current="true"{% endif %}>Last {{ days }} days</a>
+      {% endfor %}
+    </nav>
+  </header>
+  <nav class="catalog-tabs" aria-label="Usage views">
+    <a href="{{ url_for('usage_dashboard', view='activity', days=report.days) }}" {% if view == 'activity' %}aria-current="page"{% endif %}>Activity</a>
+    <a href="{{ url_for('usage_dashboard', view='costs', days=report.days) }}" {% if view == 'costs' %}aria-current="page"{% endif %}>Costs</a>
+    {% if managed_runtime %}<a href="{{ url_for('managed_runs') }}">Managed runs</a>{% endif %}
+  </nav>
+
+  <p class="usage-period">
+    {{ report.first.strftime('%-d %b %Y') }} – {{ report.today.strftime('%-d %b %Y') }}
+    <span>{{ timezone }}</span>
+  </p>
+  <dl class="usage-metrics">
+    {% for label, value in (report.metrics if view == 'activity' else report.cost_cards) %}
+    <div><dt>{{ label }}</dt><dd>{{ value }}</dd></div>
+    {% endfor %}
+  </dl>
+
+  {% if view == 'activity' %}
+    <section class="usage-panel" aria-labelledby="daily-activity">
+      <div class="usage-section-heading">
+        <h2 id="daily-activity">Daily activity</h2>
+        <ul class="usage-legend">
+          <li><i class="usage-series-1"></i>Slack replies</li>
+          <li><i class="usage-series-2"></i>Scheduled briefs</li>
+          <li><i class="usage-series-3"></i>Manual briefs</li>
+        </ul>
+      </div>
+      <div class="usage-chart-scroll" tabindex="0" role="region" aria-label="Daily activity chart">
+        <div class="usage-chart {% if report.days > 7 %}usage-chart-dense{% endif %}" aria-hidden="true">
+          <div class="usage-axis"><span>{{ report.chart_max }}</span><span>0</span></div>
+          {% for day, counts in report.daily %}
+            <div class="usage-day" title="{{ day.strftime('%-d %b') }} · {{ counts[0] }} replies · {{ counts[1] }} scheduled · {{ counts[2] }} manual">
+              <div class="usage-bars">
+              {% for count in counts %}
+                <progress class="usage-series-{{ loop.index }}" value="{{ count }}" max="{{ report.chart_max }}"></progress>
+              {% endfor %}
+              </div>
+              <small>{% if report.days == 7 or loop.first or loop.last or
+                (report.days == 30 and loop.index % 3 == 0) or (report.days == 90 and loop.index % 10 == 0) %}{{ day.strftime('%-d %b') }}{% endif %}</small>
+            </div>
+          {% endfor %}
+        </div>
+      </div>
+      <details class="usage-chart-data">
+        <summary>View daily counts</summary>
+        <div class="usage-table-scroll">
+          <table>
+            <thead><tr><th scope="col">Date</th><th scope="col">Replies</th><th scope="col">Scheduled runs</th><th scope="col">Manual runs</th></tr></thead>
+            <tbody>
+              {% for day, counts in report.daily %}
+                <tr><th scope="row"><time datetime="{{ day.isoformat() }}">{{ day.strftime('%-d %b') }}</time></th>
+                    {% for count in counts %}<td>{{ count }}</td>{% endfor %}</tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+
+    <section class="usage-panel" aria-labelledby="connection-activity">
+      <div class="usage-section-heading">
+        <h2 id="connection-activity">Connection activity</h2>
+        <span>{{ report.count }} recorded {{ 'call' if report.count == 1 else 'calls' }}</span>
+      </div>
+      {% if report.connections %}
+        <div class="usage-table-scroll" tabindex="0" role="region" aria-label="Connection activity table">
+          <table class="usage-log">
+            <thead><tr><th scope="col">Provider and action</th><th scope="col">Used by</th><th scope="col">Status</th><th scope="col">Time</th></tr></thead>
+            <tbody>
+            {% for provider, action, category, status, timestamp in report.connections %}
+              <tr>
+                <th scope="row"><strong>{{ provider_names.get(provider, provider) }}</strong><code>{{ action }}</code></th>
+                <td>{{ category }}</td>
+                <td><span class="usage-status usage-status-{{ status }}">{{ {
+                  'completed': 'Completed', 'failed': 'Failed', 'approval': 'Awaiting approval',
+                  'started': 'Started', 'unconfirmed': 'Unconfirmed'
+                }.get(status, status | capitalize) }}</span></td>
+                <td><time datetime="{{ timestamp.isoformat() }}">{{ timestamp.strftime('%-d %b, %H:%M %Z') }}</time></td>
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% if report.last_page > 1 %}
+        <nav class="usage-pages" aria-label="Connection activity pages">
+          <span>Page {{ report.page }} of {{ report.last_page }}</span>
+          {% if report.page > 1 %}
+          <a class="button" href="{{ url_for('usage_dashboard', days=report.days, page=report.page - 1) }}#connection-activity">Previous</a>
+          {% endif %}
+          {% if report.page < report.last_page %}
+          <a class="button" href="{{ url_for('usage_dashboard', days=report.days, page=report.page + 1) }}#connection-activity">Next</a>
+          {% endif %}
+        </nav>
+        {% endif %}
+      {% else %}
+        <p class="usage-empty">No connection calls recorded for this period.</p>
+      {% endif %}
+      <p class="usage-note">Connection activity is collected from {{ report.coverage.strftime('%-d %b %Y') }}.</p>
+    </section>
+  {% else %}
+    <section class="usage-panel" aria-labelledby="usage-breakdown">
+      <div class="usage-section-heading">
+        <h2 id="usage-breakdown">OpenAI costs by model</h2>
+        <span>Estimated USD</span>
+      </div>
+      {% if report.models %}
+      <div class="usage-table-scroll" tabindex="0" role="region" aria-label="OpenAI cost estimates by model">
+        <table>
+          <thead><tr><th scope="col">Model</th><th scope="col">Used by</th><th scope="col">Requests</th>
+              <th scope="col">Input tokens</th><th scope="col">Cached tokens</th><th scope="col">Output tokens</th>
+              <th scope="col">Search calls</th><th scope="col">Estimated cost</th></tr></thead>
+          <tbody>
+            {% for category, model, calls, priced, cost, input, cached, output, searches in report.models %}
+            <tr><th scope="row">{{ model }}</th><td>{{ category }}</td><td>{{ calls }}</td>
+              <td>{{ '{:,}'.format(input) if input is not none else '—' }}</td>
+              <td>{{ '{:,}'.format(cached) if cached is not none else '—' }}</td>
+              <td>{{ '{:,}'.format(output) if output is not none else '—' }}</td>
+              <td>{{ searches }}</td><td>{{ cost }}{% if priced < calls %}<small>{{ calls - priced }} unpriced</small>{% endif %}</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+        <p class="usage-empty">No OpenAI requests recorded for this period.</p>
+      {% endif %}
+      <p class="usage-note">The estimate uses recorded API usage and <a href="https://developers.openai.com/api/docs/pricing">OpenAI’s published standard rates</a>.
+      {{ report.measurements - report.unpriced }} of {{ report.measurements }} recorded requests have a price.
+      Metering began {{ report.coverage.strftime('%-d %b %Y') }}. Provider subscriptions, hosting charges, taxes, and credits are outside this estimate.</p>
+    </section>
+  {% endif %}
+</main>
+{% endblock %}

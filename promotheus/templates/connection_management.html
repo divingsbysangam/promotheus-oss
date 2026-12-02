@@ -37,7 +37,7 @@
   <div class="catalog-list">
     {% for key, provider, state in rows if key in ('calendar', 'todoist') %}
       <a class="catalog-list-link" href="{{ url_for('index', edit=key) }}#{{ key }}">
-        <strong>{{ provider.name }}</strong>
+        <strong class="provider">{{ provider_icon(key) }} {{ provider.name }}</strong>
         <span>{{ 'Connected' if state.connected else 'Not connected' }} <span aria-hidden="true">↗</span></span>
       </a>
     {% endfor %}

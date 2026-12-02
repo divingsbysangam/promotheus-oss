@@ -9,6 +9,7 @@ dependencies = [
     "cryptography>=45",
     "flask>=3.1,<4",
     "google-auth-oauthlib>=1.2,<2",
+    "httpx2>=2.17,<3",
     "openai-agents==0.26.1",
     "python-dotenv>=1,<2",
     "requests>=2.32,<3",

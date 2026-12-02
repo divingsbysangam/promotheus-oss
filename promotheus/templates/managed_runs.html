@@ -1,0 +1,17 @@
+{% extends 'base.html' %}
+{% block title %}Managed runs · Promotheus{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ url_for('static', filename='catalog.css') }}"><link rel="stylesheet" href="{{ url_for('static', filename='usage.css') }}">{% endblock %}
+{% block content %}
+<main class="shell catalog-main usage-main">
+  <header class="catalog-intro"><h1>Managed runs</h1><p>Recent Slack requests and scheduled work on the OpenAI Agents API.</p></header>
+  <nav class="catalog-tabs" aria-label="Usage views"><a href="{{ url_for('usage_dashboard') }}">Activity</a><a href="{{ url_for('usage_dashboard', view='costs') }}">Costs</a><a href="{{ url_for('managed_runs') }}" aria-current="page">Managed runs</a></nav>
+  {% if history %}
+  <div class="usage-panel usage-table-scroll"><table>
+    <thead><tr><th scope="col">Work</th><th scope="col">Status</th><th scope="col">Updated</th></tr></thead>
+    <tbody>{% for name, status, updated in history %}<tr><th scope="row">{{ name }}</th>
+      <td>{{ {'approval': 'Waiting for approval', 'sent': 'Delivered', 'unknown': 'Delivery unconfirmed'}.get(status, status | capitalize) }}</td>
+      <td>{{ updated | local_time }}</td></tr>{% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="catalog-empty">No managed runs yet.</p>{% endif %}
+</main>
+{% endblock %}

@@ -3,6 +3,7 @@ import json
 
 from .config import Settings
 from .openai_api import create_response, output_text_parts
+from .render_openai import openai_bearer
 from .sources import CalendarEvent, SourceUnavailable, Task
 
 
@@ -30,7 +31,7 @@ def focus_summary(
             for task in tasks[:12]
         ],
     }
-    result = create_response(settings.openai_api_key, {
+    result = create_response(openai_bearer(settings), {
         "model": settings.openai_model,
         "instructions": (
             "Write a plain-text focus note for a personal daily brief in at most two short "

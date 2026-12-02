@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}{{ 'Edit routine' if routine else 'New routine' }} · Promotheus{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ url_for('static', filename='catalog.css') }}">{% endblock %}
+{% block body_class %}catalog-page{% endblock %}
+{% block content %}
+<main class="shell catalog-main">
+  <header class="catalog-banner">
+    <div class="catalog-intro">
+      <a href="{{ url_for('automations', routine=routine.id) if routine else url_for('automations') }}">← Automations</a>
+      <h1>{{ 'Edit routine' if routine else 'New routine' }}</h1>
+    </div>
+  </header>
+  <div class="catalog-content">
+    {% for category, message in get_flashed_messages(with_categories=true) %}
+      <p class="notice {{ category }}" role="alert">{{ message }}</p>
+    {% endfor %}
+    <form class="editor catalog-panel" method="post">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="revision" value="{{ routine.revision if routine else '' }}">
+      <label>Name <input name="name" value="{{ routine.name if routine else '' }}" maxlength="100" required></label>
+      <label>Instructions
+        <textarea name="instructions" rows="8" maxlength="18000" required>{{ routine.instructions if routine else '' }}</textarea>
+      </label>
+      <fieldset>
+        <legend>Repeat on</legend>
+        {% for label in ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday') %}
+          <label><input type="checkbox" name="days" value="{{ loop.index0 }}"
+            {% if not routine or loop.index0 in routine.days %}checked{% endif %}> {{ label }}</label>
+        {% endfor %}
+      </fieldset>
+      <label>Start time <input name="start" type="time" value="{{ routine.start if routine else '' }}" required></label>
+      <label>Delivery deadline (optional) <input name="deadline" type="time" value="{{ routine.deadline if routine else '' }}"></label>
+      <label>Timezone <input name="timezone" value="{{ routine.timezone if routine else timezone }}" required></label>
+      <label>Destination
+        <input name="destination" value="{{ routine.destination if routine else 'dm' }}" aria-describedby="destination-hint" required>
+      </label>
+      <p id="destination-hint">Enter dm or a Slack channel ID where Promotheus can post.</p>
+      <button class="button primary" type="submit">Save routine</button>
+    </form>
+  </div>
+</main>
+{% endblock %}

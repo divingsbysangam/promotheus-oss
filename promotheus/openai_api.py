@@ -1,12 +1,14 @@
 import requests
 
 from .sources import SourceUnavailable
+from .usage import record_openai
 
 
 def create_response(api_key: str, payload: dict, *, timeout: int) -> dict:
     if not api_key:
         raise SourceUnavailable("Set OPENAI_API_KEY to use this feature.")
 
+    result = None
     try:
         response = requests.post(
             "https://api.openai.com/v1/responses",
@@ -27,6 +29,12 @@ def create_response(api_key: str, payload: dict, *, timeout: int) -> dict:
         raise SourceUnavailable(f"OpenAI returned HTTP {error.response.status_code}.") from None
     except (requests.RequestException, ValueError):
         raise SourceUnavailable("Could not reach OpenAI. Try again in a moment.") from None
+    finally:
+        measured = result if isinstance(result, dict) else {}
+        items = measured.get("output")
+        search_calls = sum(isinstance(item, dict) and item.get("type") == "web_search_call"
+                           for item in (items if isinstance(items, list) else []))
+        record_openai(measured.get("model") or payload.get("model"), measured.get("usage"), search_calls)
 
     if not isinstance(result, dict) or result.get("status") != "completed":
         raise SourceUnavailable("OpenAI did not return a complete response. Try a shorter request.")

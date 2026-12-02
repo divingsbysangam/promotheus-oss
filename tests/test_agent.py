@@ -87,6 +87,40 @@ class AgentTests(TestCase):
         self.assertIn(b'Authorized Google token JSON', edit)
         self.assertNotIn(b'aria-labelledby="todoist-title"', edit)
 
+    def test_connections_links_to_the_latest_active_approval(self):
+        self.mcp.set_enabled(True)
+        self.mcp.stash('approval', {'title': 'Older approval'})
+        key = self.mcp.stash('approval', {'title': 'Draft <review>'})
+        self.mcp.stash('approval', {'title': 'Expired approval'}, lifetime=-1)
+        self.assertEqual(self.client.get('/connections').location, '/login')
+        self.login()
+        dashboard = self.client.get('/connections').data
+        self.assertIn(f'/agent/approvals/{key}'.encode(), dashboard)
+        self.assertIn(b'Draft &lt;review&gt;', dashboard)
+        self.assertNotIn(b'Older approval', dashboard)
+        self.assertNotIn(b'Expired approval', dashboard)
+        self.mcp.set_enabled(False)
+        self.assertNotIn(b'Action awaiting approval', self.client.get('/connections').data)
+
+    def test_retired_superhuman_connection_is_removed_from_saved_state(self):
+        self.mcp._save_credentials('superhuman', {'access_token': 'fixture'})
+        self.mcp._save_credentials('todoist', {'access_token': 'fixture'})
+        self.mcp.set_access('superhuman', True)
+        self.mcp.set_access('todoist', True)
+        oauth_state = self.mcp.stash('oauth:superhuman', {'client_secret': 'fixture'})
+
+        store = MCPConnections(self.store)
+        self.assertEqual(store.connected(), {'todoist'})
+        self.assertEqual(set(store.snapshot()), {'todoist'})
+        self.assertIsNone(store.pending('oauth:superhuman', oauth_state))
+        with self.state.connect() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM mcp_access WHERE service='superhuman'").fetchone())
+
+        self.login()
+        self.assertNotIn(b'Superhuman', self.client.get('/connections').data)
+        self.assertEqual(self.client.get('/connections?account=superhuman').status_code, 404)
+        self.assertEqual(self.client.get('/agent/oauth/superhuman/callback').status_code, 404)
+
     def test_automations_display_real_history_and_require_csrf_for_controls(self):
         path = '/automations/morning_brief'
         self.assertEqual(self.client.get(path).location, '/login')
@@ -474,3 +508,124 @@ class AgentTests(TestCase):
         message = client.chat_postMessage.call_args.kwargs
         self.assertEqual(message['thread_ts'], '1.0')
         self.assertEqual(message['blocks'][1]['elements'][0]['action_id'], 'agent_approve')
+
+    def test_dm_recovers_delivered_replies_after_restart_when_slack_history_fails(self):
+        self.mcp.set_enabled(True)
+        client = Mock(spec=WebClient)
+        client.chat_postMessage.return_value = {'ts': '1.1'}
+        agent = Mock(spec=SlackAgent, connections=self.mcp)
+        agent.answer.return_value = AgentReply('I found the architecture notes in a private Notion page.')
+        event = {'channel_type': 'im', 'channel': 'DTEST', 'user': 'UOWNER', 'ts': '1.0',
+                 'text': 'Find the architecture notes.'}
+        handle_dm(event, client, self.settings, self.state, agent=agent)
+
+        restarted = Mock(spec=SlackAgent, connections=MCPConnections(self.store))
+        restarted.answer.return_value = AgentReply('Here is the revised summary.')
+        client.conversations_replies.side_effect = OSError('Slack history unavailable')
+        client.chat_postMessage.return_value = {'ts': '1.3'}
+        followup = {**event, 'thread_ts': '1.0', 'ts': '1.2', 'text': 'Summarize the second section.'}
+        handle_dm(followup, client, self.settings, self.state, agent=restarted)
+
+        restarted.answer.assert_called_once_with(followup['text'], [
+            {'role': 'user', 'content': event['text']},
+            {'role': 'assistant', 'content': agent.answer.return_value.text},
+        ], 'DTEST', '1.0')
+        data = self.state.path.read_bytes()
+        self.assertNotIn(event['text'].encode(), data)
+        self.assertNotIn(agent.answer.return_value.text.encode(), data)
+
+    def test_dm_with_uncertain_delivery_preserves_only_the_owner_message(self):
+        self.mcp.set_enabled(True)
+        client = Mock(spec=WebClient)
+        client.chat_postMessage.side_effect = TimeoutError()
+        agent = Mock(spec=SlackAgent, connections=self.mcp)
+        agent.answer.return_value = AgentReply('This post could be missing.')
+        event = {'channel_type': 'im', 'channel': 'DTEST', 'user': 'UOWNER', 'ts': '1.0',
+                 'text': 'Check the release notes.'}
+        handle_dm(event, client, self.settings, self.state, agent=agent)
+
+        self.assertEqual(self.mcp.remembered_thread('DTEST', '1.0', '1.2'), [
+            {'role': 'user', 'content': event['text']},
+        ])
+        self.assertEqual(self.mcp.remembered_thread('DOTHER', '1.0', '1.2'), [])
+
+    def test_long_thread_preserves_original_and_checkpoint_after_restart(self):
+        self.mcp.set_enabled(True)
+        settings = replace(self.settings, openai_api_key='fixture-key')
+        slack = Mock(spec=WebClient)
+        slack.chat_postMessage.return_value = {'ts': '99.1'}
+        original = 'Review the release architecture using GitHub. ' + 'x' * 3400 + ' Preserve API compatibility.'
+        slack.conversations_replies.return_value = {'messages': [
+            {'ts': '1.0', 'text': original, 'user': 'UOWNER'},
+            *({'ts': f'{n}.0', 'text': f'Follow-up {n}', 'user': 'UOWNER'} for n in range(2, 40)),
+        ]}
+
+        async def first_run(sdk_agent, inputs, **_kwargs):
+            self.assertTrue(any(original in item['content'] for item in inputs))
+            tool = next(tool for tool in sdk_agent.tools if tool.name == 'save_task_checkpoint')
+            args = '{"checkpoint":"Review PR 42 in example/repo. Keep API compatibility."}'
+            context = ToolContext(context=None, tool_name=tool.name, tool_call_id='call_checkpoint', tool_arguments=args)
+            await tool.on_invoke_tool(context, args)
+            return SimpleNamespace(interruptions=[], final_output='Ready.')
+
+        agent = SlackAgent(settings, self.mcp, 'https://promotheus.example.com')
+        event = {'channel_type': 'im', 'channel': 'DTEST', 'user': 'UOWNER', 'thread_ts': '1.0'}
+        with patch('promotheus.agent.Runner.run', side_effect=first_run):
+            handle_dm({**event, 'ts': '40.0', 'text': 'Use the release branch.'}, slack, settings, self.state, agent=agent)
+        slack.assistant_threads_setStatus.assert_any_call(
+            channel_id='DTEST', thread_ts='1.0', status='is reading your request…',
+        )
+        slack.assistant_threads_setStatus.assert_called_with(channel_id='DTEST', thread_ts='1.0', status='')
+        self.assertNotIn(b'Keep API compatibility', self.state.path.read_bytes())
+
+        reloaded = SlackAgent(settings, MCPConnections(self.store), 'https://promotheus.example.com')
+        with patch('promotheus.agent.Runner.run', new_callable=AsyncMock) as run:
+            run.return_value = SimpleNamespace(interruptions=[], final_output='Updated.')
+            reloaded.answer('Also include deployment risks.', [], 'DTEST', '1.0')
+        restored = run.call_args.args[1][0]['content']
+        self.assertIn('Preserve API compatibility', restored)
+        self.assertIn('Use the release branch', restored)
+        self.assertIn('Review PR 42 in example/repo', restored)
+
+    def test_approved_routine_appears_in_dashboard_and_preview_stays_private(self):
+        from promotheus.bot import agent_routines_tick
+
+        self.login()
+        self.mcp.set_enabled(True)
+        settings = replace(self.settings, openai_api_key='fixture-key')
+        agent = SlackAgent(settings, self.mcp, 'https://promotheus.example.com')
+        args = ('{"name":"PR review digest","instructions":"Summarize open PR findings and architectural risks.",'
+                '"days":[0,1,2,3,4,5,6],"start":"05:00","deadline":"08:00","timezone":"Asia/Kolkata",'
+                '"destination":"CPROJECT99","routine_id":""}')
+
+        async def propose(sdk_agent, _inputs, **_kwargs):
+            tool = next(tool for tool in sdk_agent.tools if tool.name == 'propose_routine')
+            context = ToolContext(context=None, tool_name=tool.name, tool_call_id='call_propose', tool_arguments=args)
+            output = await tool.on_invoke_tool(context, args)
+            return SimpleNamespace(interruptions=[], final_output=output)
+
+        with patch('promotheus.agent.Runner.run', side_effect=propose):
+            first = agent.answer('Schedule my PR review digest.', [], 'DTEST', '1.0')
+            revised = agent.answer('Keep it daily.', [], 'DTEST', '1.0')
+        self.assertEqual(self.mcp.routines.list(), [])
+        with self.assertRaises(SourceUnavailable):
+            agent.decide(first.approval, True)
+        _, _, result = agent.decide(revised.approval, True)
+        routine = self.mcp.routines.list()[0]
+        self.assertIn('/automations/' + routine.id, result.text)
+        path = '/automations/' + routine.id
+        self.assertIn(b'PR review digest', self.client.get('/automations').data)
+        self.assertIn(b'Summarize open PR findings', self.client.get(path).data)
+        self.assertTrue(self.mcp.routines.enqueue(routine, 'preview-request'))
+        slack = Mock(spec=WebClient)
+        slack.conversations_open.return_value = {'channel': {'id': 'DTEST'}}
+        slack.chat_postMessage.return_value = {'ts': '2.2'}
+        outside_window = datetime(2026, 12, 2, 10, tzinfo=settings.timezone)
+        during_window = datetime(2026, 12, 3, 5, tzinfo=settings.timezone)
+        with patch.object(agent, 'run_routine', return_value=AgentReply('Draft findings.')) as render:
+            agent_routines_tick(slack, settings, self.state, agent, outside_window)
+            self.assertEqual(slack.chat_postMessage.call_args.kwargs['channel'], 'DTEST')
+            agent_routines_tick(slack, settings, self.state, agent, during_window)
+            self.assertEqual(slack.chat_postMessage.call_args.kwargs['channel'], 'CPROJECT99')
+            agent_routines_tick(slack, settings, self.state, agent, during_window)
+            self.assertEqual(render.call_count, 2)

@@ -12,7 +12,7 @@
   </a>
   <section class="catalog-panel catalog-provider-panel" id="mcp-{{ selected_account }}" aria-labelledby="mcp-title-{{ selected_account }}">
     <div class="catalog-provider-heading">
-      {% if card is defined %}{{ icon(card) }}{% endif %}
+      {% if card is defined %}{{ provider_icon(card.key) }}{% endif %}
       <div>
         <h2 id="mcp-title-{{ selected_account }}">{{ provider_title }}</h2>
         {% if card is defined and card.description %}<p>{{ card.description }}</p>{% endif %}
@@ -28,7 +28,10 @@
           {% for service_id, service in services.items() if service.account == key and (selected_account == key or service_id == selected_account) %}
             {% set can_enable = scope_current.get(service_id, true) %}
             <div class="catalog-access-row">
-              <div><strong>{{ service.name }}</strong><small>{{ 'Permission required' if not can_enable else 'Enabled' if service_id in mcp_access else 'Paused' }}</small></div>
+              <div class="provider">
+                {{ provider_icon(service_id) }}
+                <div><strong>{{ service.name }}</strong><small>{{ 'Permission required' if not can_enable else 'Enabled' if service_id in mcp_access else 'Paused' }}</small></div>
+              </div>
               {% if can_enable %}
                 <form method="post" action="{{ url_for('mcp_access', service=service_id, action='pause' if service_id in mcp_access else 'allow') }}">
                   <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -42,7 +45,9 @@
           {% endfor %}
         </div>
       {% endif %}
-      {% if key == 'google' and google_setup_origin %}
+      {% if key == 'github' %}
+        {% include 'github_connection.html' %}
+      {% elif key == 'google' and google_setup_origin %}
         <p class="catalog-setup-note">Use the registered Google Workspace address to {{ 'refresh permissions' if is_connected else 'connect' }}.</p>
         <a class="button primary" href="{{ google_setup_origin }}{{ url_for('index', tab='manage', account=selected_account) }}">Open Google Workspace setup <span aria-hidden="true">↗</span></a>
       {% else %}

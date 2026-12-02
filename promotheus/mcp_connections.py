@@ -12,9 +12,14 @@ from agents.mcp import MCPServerStreamableHttp
 from cryptography.fernet import InvalidToken
 import requests
 
+from . import github_oauth
 from .connections import ConnectionStore
 from .cora_mcp import run_cora
+from . import mcp_registry, mcp_registry_oauth
+from .routines import RoutineStore
 from .sources import SourceUnavailable
+from .memory import PersonalMemory
+from .managed_store import ManagedStore
 
 
 @dataclass(frozen=True)
@@ -56,10 +61,9 @@ SERVICES = {
     'gamma': Service('gamma', 'Gamma', 'https://mcp.gamma.app/mcp', tool_timeout=60),
     'granola': Service('granola', 'Granola', 'https://mcp.granola.ai/mcp'),
     'cloudflare': Service('cloudflare', 'Cloudflare', 'https://mcp.cloudflare.com/mcp'),
-    'superhuman': Service('superhuman', 'Superhuman', 'https://mcp.mail.superhuman.com/mcp'),
     'hunter': Service('hunter', 'Hunter', 'https://mcp.hunter.io/mcp'),
     'context7': Service('context7', 'Context7', 'https://mcp.context7.com/mcp'),
-    'github': Service('github', 'GitHub', 'https://api.githubcopilot.com/mcp/'),
+    'github': Service('github', 'GitHub', github_oauth.MCP_URL),
     'tavily': Service('tavily', 'Tavily', 'https://mcp.tavily.com/mcp/', tool_timeout=60),
     'gemini': Service('gemini', 'Gemini', '', tool_timeout=40),
     'googlephotos': Service('googlephotos', 'Google Photos', '', tool_timeout=35),
@@ -124,15 +128,9 @@ ACCOUNTS = {
         'Cloudflare', 'https://mcp.cloudflare.com/authorize', 'https://mcp.cloudflare.com/token',
         ('offline_access', 'user:read', 'account:read'), 'https://mcp.cloudflare.com/register', SERVICES['cloudflare'].url,
     ),
-    'superhuman': Account(
-        'Superhuman', 'https://mcp.auth.mail.superhuman.com/oauth2/authorize',
-        'https://mcp.auth.mail.superhuman.com/oauth2/token', ('openid', 'profile', 'email', 'offline_access'),
-        'https://mcp.auth.mail.superhuman.com/oauth2/register', SERVICES['superhuman'].url,
-    ),
     'hunter': Account('Hunter', api_token_url='https://hunter.io/dashboard/api', token_header='X-API-Key', token_prefix=''),
     'context7': Account('Context7', api_token_url='https://context7.com/dashboard'),
-    'github': Account('GitHub', api_token_url='https://github.com/settings/personal-access-tokens',
-                      api_token_label='Personal access token'),
+    'github': Account('GitHub'),
     'tavily': Account('Tavily', api_token_url='https://app.tavily.com/home'),
     'gemini': Account('Gemini', api_token_url='https://aistudio.google.com/app/apikey'),
     'googlephotos': Account('Google Photos', api_token_url='https://dashboard.composio.dev/',
@@ -145,17 +143,28 @@ def mcp_headers(account: str, token: str) -> dict[str, str]:
     return {provider.token_header: provider.token_prefix + token, 'Accept-Encoding': 'gzip'}
 
 
-async def _verify_remote_token(account: str, token: str) -> None:
+async def _verify_remote_token(account: str, token: str, *, github_app: bool = False) -> None:
+    headers = mcp_headers(account, token)
+    if github_app:
+        headers['X-MCP-Toolsets'] = github_oauth.TOOLSETS
     server = MCPServerStreamableHttp(name=account, params={
-        'url': SERVICES[account].url, 'headers': mcp_headers(account, token), 'timeout': 8,
+        'url': SERVICES[account].url, 'headers': headers, 'timeout': 8,
     }, client_session_timeout_seconds=8)
     try:
         async with asyncio.timeout(10), server:
             tools = await server.list_tools()
     except Exception:
+        if github_app:
+            raise SourceUnavailable(
+                'GitHub verified your repository access, but GitHub MCP could not start. Check GitHub MCP access.'
+            ) from None
         raise SourceUnavailable(f'{ACCOUNTS[account].name} could not verify the credential. Check it and try again.') from None
     if not tools:
         raise SourceUnavailable(f'{ACCOUNTS[account].name} returned no available tools for this credential.')
+    if github_app and not {'pull_request_read', 'get_file_contents'}.issubset(
+        tool.name for tool in tools if github_oauth.repository_tool(tool)
+    ):
+        raise SourceUnavailable('GitHub did not expose both file and pull-request tools for this installation.')
 
 
 def _post(url: str, **options) -> dict:
@@ -176,6 +185,9 @@ class MCPConnections:
         self.state = connections.state
         self.cipher = connections.cipher
         self.refresh_lock = Lock()
+        self.routines = RoutineStore(self.state, self._pack, self._unpack)
+        self.memory = PersonalMemory(self.state, self._pack, self._unpack)
+        self.managed = ManagedStore(self.state, self._pack, self._unpack)
         with self.state.connect() as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS mcp_accounts (
@@ -183,11 +195,43 @@ class MCPConnections:
                 );
                 CREATE TABLE IF NOT EXISTS mcp_access (service TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS mcp_preferences (name TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS mcp_custom (key TEXT PRIMARY KEY, remote TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS mcp_github_app (
+                    id INTEGER PRIMARY KEY CHECK (id=1), secret BLOB NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS mcp_github_setup (
+                    id INTEGER PRIMARY KEY CHECK (id=1), stage TEXT NOT NULL, notice TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS agent_threads (
+                    channel TEXT NOT NULL, thread TEXT NOT NULL, checkpoint BLOB NOT NULL,
+                    PRIMARY KEY (channel, thread)
+                );
+                CREATE TABLE IF NOT EXISTS agent_thread_messages (
+                    channel TEXT NOT NULL, thread TEXT NOT NULL, ts TEXT NOT NULL, message BLOB NOT NULL,
+                    PRIMARY KEY (channel, thread, ts)
+                );
+                CREATE TABLE IF NOT EXISTS personal_preferences (
+                    name TEXT PRIMARY KEY, data BLOB NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS managed_sessions (scope TEXT PRIMARY KEY, session TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS managed_runs (
+                    id TEXT PRIMARY KEY, scope TEXT NOT NULL, status TEXT NOT NULL, payload BLOB NOT NULL,
+                    session TEXT, previous_turn TEXT, turn TEXT, output BLOB,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS managed_runs_scope ON managed_runs(scope);
+                CREATE TABLE IF NOT EXISTS managed_calls (
+                    session TEXT NOT NULL, call TEXT NOT NULL, status TEXT NOT NULL, result BLOB,
+                    PRIMARY KEY(session,call)
+                );
                 CREATE TABLE IF NOT EXISTS mcp_pending (
                     purpose TEXT NOT NULL, key TEXT NOT NULL, secret BLOB NOT NULL, expires REAL NOT NULL,
                     PRIMARY KEY (purpose, key)
                 );
             ''')
+            db.execute("DELETE FROM mcp_access WHERE service='superhuman'")
+            db.execute("DELETE FROM mcp_accounts WHERE account='superhuman'")
+            db.execute("DELETE FROM mcp_pending WHERE purpose='oauth:superhuman'")
 
     def _pack(self, data: dict) -> bytes:
         return self.cipher.encrypt(json.dumps(data).encode())
@@ -197,6 +241,42 @@ class MCPConnections:
             return json.loads(self.cipher.decrypt(data))
         except (InvalidToken, ValueError):
             raise SourceUnavailable('Could not unlock the saved agent authorization.') from None
+
+    def task_context(self, channel: str, thread: str) -> dict:
+        with self.state.connect() as db:
+            row = db.execute('SELECT checkpoint FROM agent_threads WHERE channel=? AND thread=?',
+                             (channel, thread)).fetchone()
+        return self._unpack(row[0]) if row else {}
+
+    def save_task_context(self, channel: str, thread: str, context: dict) -> None:
+        with self.state.connect() as db:
+            db.execute('''INSERT INTO agent_threads VALUES (?, ?, ?)
+                          ON CONFLICT(channel, thread) DO UPDATE SET checkpoint=excluded.checkpoint''',
+                       (channel, thread, self._pack(context)))
+
+    def remember_thread_message(self, channel: str, thread: str, ts: str, role: str, text: str) -> None:
+        with self.state.connect() as db:
+            db.execute('INSERT OR IGNORE INTO agent_thread_messages VALUES (?, ?, ?, ?)',
+                       (channel, thread, ts, self._pack({'role': role, 'content': text[:18000]})))
+            db.execute('''DELETE FROM agent_thread_messages WHERE channel=? AND thread=? AND ts IN (
+                              SELECT ts FROM agent_thread_messages WHERE channel=? AND thread=?
+                              ORDER BY CAST(ts AS REAL) DESC LIMIT -1 OFFSET 24
+                          )''', (channel, thread, channel, thread))
+
+    def remembered_thread(self, channel: str, thread: str, before: str) -> list[dict]:
+        with self.state.connect() as db:
+            rows = db.execute('''SELECT message FROM agent_thread_messages WHERE channel=? AND thread=?
+                                 AND CAST(ts AS REAL) < CAST(? AS REAL) ORDER BY CAST(ts AS REAL)''',
+                              (channel, thread, before)).fetchall()
+        recent = []
+        remaining = 42000
+        for row in reversed(rows):
+            item = self._unpack(row[0])
+            remaining -= len(item['content'])
+            if remaining < 0:
+                break
+            recent.append(item)
+        return recent[::-1]
 
     def stash(self, purpose: str, data: dict, lifetime: int = 900) -> str:
         key = secrets.token_urlsafe(32)
@@ -218,6 +298,17 @@ class MCPConnections:
                                  args).fetchone()
         return self._unpack(row[0]) if row else None
 
+    def latest_approval(self) -> tuple[str, str] | None:
+        with self.state.connect() as db:
+            row = db.execute("""SELECT key, secret FROM mcp_pending WHERE purpose='approval' AND expires>?
+                ORDER BY rowid DESC LIMIT 1""", (time(),)).fetchone()
+        if row:
+            try:
+                return row[0], self._unpack(row[1]).get('title', 'Review a pending action')
+            except SourceUnavailable:
+                pass
+        return None
+
     def enabled(self) -> bool:
         with self.state.connect() as db:
             return db.execute("SELECT 1 FROM mcp_preferences WHERE name='slack_agent'").fetchone() is not None
@@ -234,10 +325,38 @@ class MCPConnections:
         with self.state.connect() as db:
             return {row[0] for row in db.execute('SELECT account FROM mcp_accounts')}
 
+    def custom_remotes(self) -> dict[str, dict]:
+        with self.state.connect() as db:
+            return {key: json.loads(remote) for key, remote in db.execute('SELECT key, remote FROM mcp_custom')}
+
+    def custom_remote(self, key: str) -> dict | None:
+        with self.state.connect() as db:
+            row = db.execute('SELECT remote FROM mcp_custom WHERE key=?', (key,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def custom_runtime(self, key: str, revision: str) -> tuple[dict, bool] | None:
+        with self.state.connect() as db:
+            row = db.execute('''SELECT remote, secret FROM mcp_custom
+                                JOIN mcp_accounts ON account=key WHERE key=? AND revision=?''',
+                             (key, revision)).fetchone()
+        return (json.loads(row[0]), 'oauth' in self._unpack(row[1])) if row else None
+
+    def connect_custom(self, remote: dict, tokens: dict) -> None:
+        asyncio.run(mcp_registry.verify(remote, tokens['access_token'], oauth='oauth' in tokens))
+        key = remote['key']
+        with self.state.connect() as db:
+            db.execute('''INSERT INTO mcp_custom VALUES (?, ?)
+                          ON CONFLICT(key) DO UPDATE SET remote=excluded.remote''', (key, json.dumps(remote)))
+            db.execute('''INSERT INTO mcp_accounts VALUES (?, ?, ?)
+                          ON CONFLICT(account) DO UPDATE SET secret=excluded.secret, revision=excluded.revision''',
+                       (key, self._pack(tokens), secrets.token_hex(16)))
+            db.execute("DELETE FROM mcp_pending WHERE purpose='approval'")
+
     def snapshot(self) -> dict[str, str]:
         with self.state.connect() as db:
             accounts = {row[0]: row[1:] for row in db.execute('SELECT account, revision, secret FROM mcp_accounts')}
             enabled = {row[0] for row in db.execute('SELECT service FROM mcp_access')}
+            custom = {row[0] for row in db.execute('SELECT key FROM mcp_custom')}
         google_grant = accounts.get('google')
         scopes = ()
         if google_grant and any(SERVICES[key].google_scopes for key in enabled if key in SERVICES):
@@ -245,8 +364,10 @@ class MCPConnections:
                 scopes = self._unpack(google_grant[1]).get('scopes', ())
             except SourceUnavailable:
                 pass
-        return {key: accounts[service.account][0] for key, service in SERVICES.items()
-                if key in enabled and service.account in accounts and set(service.google_scopes).issubset(scopes)}
+        revisions = {key: accounts[service.account][0] for key, service in SERVICES.items()
+                     if key in enabled and service.account in accounts and set(service.google_scopes).issubset(scopes)}
+        revisions.update({key: accounts[key][0] for key in sorted(custom & enabled & accounts.keys())})
+        return revisions
 
     def scope_current(self, service: str) -> bool:
         provider = SERVICES[service]
@@ -261,11 +382,13 @@ class MCPConnections:
     def set_access(self, service: str, enabled: bool) -> None:
         with self.state.connect() as db:
             if enabled:
-                provider = SERVICES[service]
-                row = db.execute('SELECT secret FROM mcp_accounts WHERE account=?', (provider.account,)).fetchone()
+                db.execute('BEGIN IMMEDIATE')
+                provider = SERVICES.get(service)
+                account = provider.account if provider else service
+                row = db.execute('SELECT secret FROM mcp_accounts WHERE account=?', (account,)).fetchone()
                 if not row:
                     raise SourceUnavailable('Connect this account first.')
-                if provider.google_scopes and not set(provider.google_scopes).issubset(
+                if provider and provider.google_scopes and not set(provider.google_scopes).issubset(
                     self._unpack(row[0]).get('scopes', ())
                 ):
                     raise SourceUnavailable(f'Authorize {provider.name} in Google Workspace before enabling it.')
@@ -279,6 +402,9 @@ class MCPConnections:
             db.execute('DELETE FROM mcp_accounts WHERE account=?', (account,))
             db.executemany('DELETE FROM mcp_access WHERE service=?',
                            [(key,) for key, service in SERVICES.items() if service.account == account])
+            db.execute('DELETE FROM mcp_access WHERE service=? AND EXISTS (SELECT 1 FROM mcp_custom WHERE key=?)',
+                       (account, account))
+            db.execute('DELETE FROM mcp_custom WHERE key=?', (account,))
             db.execute("DELETE FROM mcp_pending WHERE purpose IN ('approval', ?)", ('oauth:' + account,))
 
     def _credentials(self, account: str) -> dict | None:
@@ -294,8 +420,80 @@ class MCPConnections:
             return credentials['client_id'], credentials['client_secret']
         return None
 
+    def github_app(self) -> dict | None:
+        with self.state.connect() as db:
+            row = db.execute('SELECT secret FROM mcp_github_app WHERE id=1').fetchone()
+        return self._unpack(row[0]) if row else None
+
+    def save_github_app(self, app: dict) -> None:
+        with self.state.connect() as db:
+            if not db.execute('INSERT OR IGNORE INTO mcp_github_app VALUES (1, ?)', (self._pack(app),)).rowcount:
+                raise SourceUnavailable('A GitHub App is already registered for this dashboard.')
+
+    def github_overview(self) -> dict:
+        app = self.github_app()
+        credentials = self._credentials('github') or {}
+        with self.state.connect() as db:
+            setup = db.execute('SELECT stage, notice FROM mcp_github_setup WHERE id=1').fetchone()
+        return {
+            'registered': bool(app),
+            'origin': app['origin'] if app else '',
+            'repositories': credentials.get('repositories', []),
+            'repository_selection': credentials.get('repository_selection', 'selected'),
+            'settings': credentials.get('settings', []),
+            'login': credentials.get('login', ''),
+            'stage': setup[0] if setup else '',
+            'notice': setup[1] if setup else '',
+        }
+
+    def set_github_setup(self, stage: str, notice: str = '') -> None:
+        with self.state.connect() as db:
+            db.execute('''INSERT INTO mcp_github_setup VALUES (1, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET stage=excluded.stage, notice=excluded.notice''',
+                (stage, notice))
+
+    def finish_github(self, app: dict, code: str, verifier: str, redirect_uri: str) -> None:
+        tokens = github_oauth.exchange(app, code=code, code_verifier=verifier, redirect_uri=redirect_uri)
+        selection = github_oauth.authorized_repositories(tokens['access_token'], app['id'])
+        login = github_oauth.user_login(tokens['access_token'])
+        self.set_github_setup('Verifying tools')
+        asyncio.run(_verify_remote_token('github', tokens['access_token'], github_app=True))
+        self._save_credentials('github', {**tokens, **selection, 'github_app': app['id'], 'login': login})
+
+    def github_scope(self, token: str, revision: str) -> frozenset[str] | None:
+        with self.state.connect() as db:
+            row = db.execute("SELECT secret FROM mcp_accounts WHERE account='github' AND revision=?",
+                             (revision,)).fetchone()
+        if not row:
+            raise SourceUnavailable('GitHub access changed. Start a new request.')
+        credentials = self._unpack(row[0])
+        if not credentials.get('github_app'):
+            return None
+        selection = github_oauth.authorized_repositories(token, credentials['github_app'])
+        return frozenset(repo.casefold() for repo in selection['repositories'])
+
+    def refresh_github_repositories(self) -> None:
+        with self.state.connect() as db:
+            row = db.execute("SELECT secret, revision FROM mcp_accounts WHERE account='github'").fetchone()
+        credentials = self._unpack(row[0]) if row else {}
+        if not credentials.get('github_app'):
+            raise SourceUnavailable('Sign in with GitHub before refreshing repositories.')
+        revision = row[1]
+        token = self.access_token('github', revision, require_enabled=False)
+        selection = github_oauth.authorized_repositories(token, credentials['github_app'])
+        with self.state.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            current = db.execute("SELECT secret FROM mcp_accounts WHERE account='github' AND revision=?",
+                                 (revision,)).fetchone()
+            if not current:
+                raise SourceUnavailable('GitHub access changed. Open Connections again.')
+            db.execute("UPDATE mcp_accounts SET secret=? WHERE account='github' AND revision=?",
+                       (self._pack({**self._unpack(current[0]), **selection}), revision))
+
     def start(self, account: str, redirect_uri: str, client_id: str = '', client_secret: str = '', *,
               service: str = '') -> tuple[str, str]:
+        if account == 'github':
+            raise SourceUnavailable('Use the GitHub App sign-in in Connections.')
         provider = ACCOUNTS[account]
         if provider.api_token_url:
             raise SourceUnavailable(f'Enter credentials for {provider.name} in Connections.')
@@ -396,28 +594,40 @@ class MCPConnections:
         return {**keys, 'access_token': token, 'expires': expires, 'scopes': scopes,
                 'refresh_token': data.get('refresh_token') or credentials.get('refresh_token')}
 
-    def access_token(self, key: str, revision: str) -> str:
-        account = SERVICES[key].account
+    def access_token(self, key: str, revision: str, *, require_enabled: bool = True) -> str:
+        service = SERVICES.get(key)
+        account = service.account if service else key
+        required_scopes = set(service.google_scopes) if service else set()
         with self.refresh_lock:
             with self.state.connect() as db:
                 row = db.execute('''SELECT secret FROM mcp_accounts WHERE account=? AND revision=?
-                                    AND EXISTS (SELECT 1 FROM mcp_access WHERE service=?)''',
-                                 (account, revision, key)).fetchone()
+                                    AND (NOT ? OR EXISTS (SELECT 1 FROM mcp_access WHERE service=?))''',
+                                 (account, revision, require_enabled, key)).fetchone()
             if not row:
                 raise SourceUnavailable('Access to this connection changed. Start a new request.')
             credentials = self._unpack(row[0])
-            if not set(SERVICES[key].google_scopes).issubset(credentials.get('scopes', ())):
-                raise SourceUnavailable(f'Reconnect Google Workspace for {SERVICES[key].name}.')
+            if not required_scopes.issubset(credentials.get('scopes', ())):
+                raise SourceUnavailable(f'Reconnect Google Workspace for {service.name}.')
             if credentials['expires'] is None or credentials['expires'] > time() + 60:
                 return credentials['access_token']
             if not credentials.get('refresh_token'):
-                raise SourceUnavailable(f'Reconnect {ACCOUNTS[account].name} in Connections.')
-            tokens = self._exchange(ACCOUNTS[account], credentials, grant_type='refresh_token',
-                                    refresh_token=credentials['refresh_token'])
+                name = ACCOUNTS[account].name if service else 'this MCP server'
+                raise SourceUnavailable(f'Reconnect {name} in Connections.')
+            if account == 'github' and credentials.get('github_app'):
+                app = self.github_app()
+                if not app or app['id'] != credentials['github_app']:
+                    raise SourceUnavailable('Reconnect the GitHub App in Connections.')
+                tokens = {**credentials, **github_oauth.exchange(app, grant_type='refresh_token',
+                                                                 refresh_token=credentials['refresh_token'])}
+            elif service:
+                tokens = self._exchange(ACCOUNTS[account], credentials, grant_type='refresh_token',
+                                        refresh_token=credentials['refresh_token'])
+            else:
+                tokens = mcp_registry_oauth.exchange(credentials['oauth'], refresh_token=credentials['refresh_token'])
             with self.state.connect() as db:
                 if not db.execute('UPDATE mcp_accounts SET secret=? WHERE account=? AND revision=?',
                                   (self._pack(tokens), account, revision)).rowcount:
                     raise SourceUnavailable('Access to this connection changed. Start a new request.')
-            if not set(SERVICES[key].google_scopes).issubset(tokens.get('scopes', ())):
-                raise SourceUnavailable(f'Reconnect Google Workspace for {SERVICES[key].name}.')
+            if not required_scopes.issubset(tokens.get('scopes', ())):
+                raise SourceUnavailable(f'Reconnect Google Workspace for {service.name}.')
             return tokens['access_token']

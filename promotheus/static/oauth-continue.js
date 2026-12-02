@@ -1,2 +1,6 @@
-const authorizationLink = document.getElementById('oauth-continue');
-window.location.replace(authorizationLink.href);
+const destination = document.getElementById('oauth-continue');
+if (destination instanceof HTMLFormElement) {
+  destination.requestSubmit();
+} else if (destination) {
+  window.location.replace(destination.href);
+}

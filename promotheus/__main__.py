@@ -10,6 +10,7 @@ from slack_sdk.errors import SlackApiError, SlackClientError
 from .bot import run_bot, send_test_brief
 from .brief import build_brief
 from .config import ConfigError, Settings
+from .render_openai import openai_bearer
 from .sources import SourceUnavailable, authorize_calendar
 from .state import State
 
@@ -25,6 +26,7 @@ def main() -> int:
     commands.add_parser("preview", help="Read Calendar and Todoist and print today's brief")
     commands.add_parser("history", help="Show recent scheduled deliveries")
     commands.add_parser("test-delivery", help="Verify all sources and send one test brief to your Slack DM")
+    commands.add_parser("check-openai-identity", help="Check the Render workload identity exchange")
     auth = commands.add_parser("authorize-calendar", help="Connect the Google Calendar account")
     auth.add_argument("client_file", type=Path, help="Google Desktop OAuth client JSON")
     auth.add_argument("--no-browser", action="store_true", help="Print the consent URL for manual opening")
@@ -48,6 +50,11 @@ def main() -> int:
         elif args.command == "test-delivery":
             permalink = send_test_brief(settings)
             print(f"Slack confirmed the test DM. {permalink}".rstrip())
+        elif args.command == "check-openai-identity":
+            if settings.openai_auth_mode != "render_oidc":
+                raise ConfigError("Set OPENAI_AUTH_MODE=render_oidc to check the workload identity exchange.")
+            openai_bearer(settings)
+            print("OpenAI accepted the Render workload identity.")
         elif args.command == "history":
             rows = State(settings.state_db).brief_history()
             print("Brief date   Delivery      Updated (UTC)")

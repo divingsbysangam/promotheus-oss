@@ -31,7 +31,13 @@ class Settings:
     openai_model: str = "gpt-4.1-mini"
     openai_research_model: str = "gpt-5.4-mini"
     brief_catchup_minutes: int | None = None
+    openai_auth_mode: str = "api_key"
+    openai_identity_provider_id: str = ""
+    openai_service_account_id: str = ""
+    openai_identity_token_file: Path | None = None
     slack_workspace_url: str = "https://app.slack.com/client"
+    openai_agent_runtime: str = 'sdk'
+    openai_managed_model: str = 'gpt-6-astra'
 
     @classmethod
     def load(cls) -> "Settings":
@@ -59,6 +65,21 @@ class Settings:
                 raise ValueError
         except ValueError:
             raise ConfigError("BRIEF_CATCHUP_MINUTES must be a positive number of minutes.") from None
+        openai_auth_mode = os.getenv("OPENAI_AUTH_MODE", "api_key").strip().lower()
+        if openai_auth_mode not in {"api_key", "render_oidc"}:
+            raise ConfigError("OPENAI_AUTH_MODE must be api_key or render_oidc.")
+        runtime = os.getenv('OPENAI_AGENT_RUNTIME', 'sdk').strip().lower()
+        if runtime not in {'sdk', 'managed'}:
+            raise ConfigError('OPENAI_AGENT_RUNTIME must be sdk or managed.')
+        identity_provider_id = os.getenv("OPENAI_IDENTITY_PROVIDER_ID", "").strip()
+        service_account_id = os.getenv("OPENAI_SERVICE_ACCOUNT_ID", "").strip()
+        identity_path = os.getenv("OPENAI_IDENTITY_TOKEN_FILE", "").strip()
+        token_file = Path(identity_path) if identity_path else None
+        if openai_auth_mode == "render_oidc" and (
+            not identity_provider_id or not service_account_id or token_file is None or not token_file.is_absolute()
+        ):
+            raise ConfigError("Configure the OpenAI identity provider and service account on Render, then redeploy "
+                              "so Render can supply the identity token file.")
         workspace_url = (os.getenv("SLACK_WORKSPACE_URL", "").strip() or "https://app.slack.com/client").rstrip("/")
         try:
             workspace = urlsplit(workspace_url)
@@ -84,8 +105,18 @@ class Settings:
             openai_model=os.getenv("OPENAI_MODEL", "gpt-4.1-mini").strip(),
             openai_research_model=os.getenv("OPENAI_RESEARCH_MODEL", "gpt-5.4-mini").strip(),
             brief_catchup_minutes=catchup_minutes,
+            openai_auth_mode=openai_auth_mode,
+            openai_identity_provider_id=identity_provider_id,
+            openai_service_account_id=service_account_id,
+            openai_identity_token_file=token_file,
             slack_workspace_url=workspace_url,
+            openai_agent_runtime=runtime,
+            openai_managed_model=os.getenv('OPENAI_MANAGED_MODEL', 'gpt-6-astra').strip(),
         )
+
+    @property
+    def openai_configured(self) -> bool:
+        return bool(self.openai_api_key) or self.openai_auth_mode == "render_oidc"
 
     def require_slack(self) -> None:
         if not self.slack_bot_token.startswith("xoxb-"):

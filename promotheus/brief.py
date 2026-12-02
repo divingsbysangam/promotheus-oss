@@ -6,6 +6,7 @@ from .connections import ConnectionStore
 from .focus import focus_summary
 from .slack_text import escape_text
 from .sources import CalendarEvent, SourceUnavailable, Task, load_events, load_tasks
+from .usage import track_connection
 
 
 MAX_ITEMS_PER_SECTION = 8
@@ -64,10 +65,11 @@ def build_brief(
     events: list[CalendarEvent] | None = None
     tasks: list[Task] | None = None
     try:
-        events = (
-            load_events(settings, day, credential=connections.for_slack("calendar"))
-            if connections is not None else load_events(settings, day)
-        )
+        with track_connection(None, "calendar", "list_events"):
+            events = (
+                load_events(settings, day, credential=connections.for_slack("calendar"))
+                if connections is not None else load_events(settings, day)
+            )
         calendar = _section("Google Calendar", [_event_line(event, day) for event in events], "No events.")
     except SourceUnavailable as error:
         if require_all:
@@ -75,10 +77,11 @@ def build_brief(
         calendar = f"*Google Calendar*\n{error}"
 
     try:
-        tasks = (
-            load_tasks(settings, day, credential=connections.for_slack("todoist"))
-            if connections is not None else load_tasks(settings, day)
-        )
+        with track_connection(None, "todoist", "list_tasks"):
+            tasks = (
+                load_tasks(settings, day, credential=connections.for_slack("todoist"))
+                if connections is not None else load_tasks(settings, day)
+            )
         today = [_task_line(task, day) for task in tasks if task.due_date == day]
         overdue = [_task_line(task, day) for task in tasks if task.due_date < day]
         todoist = "\n\n".join([
@@ -92,7 +95,7 @@ def build_brief(
 
     heading = f"*Daily brief · {day:%A, %b} {day.day}*  ({settings.timezone.key})"
     sections = [heading]
-    if events is not None and tasks is not None and (settings.openai_api_key or require_all):
+    if events is not None and tasks is not None and (settings.openai_configured or require_all):
         try:
             note = focus_summary(settings, day, events, tasks)
         except SourceUnavailable as error:

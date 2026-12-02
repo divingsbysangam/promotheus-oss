@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import logging
 import os
@@ -5,22 +6,25 @@ import re
 import secrets
 import signal
 from threading import Event, Thread
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from flask import Flask, abort, flash, g, redirect, render_template, request, session, url_for
 from waitress import serve
 
+from . import github_oauth, mcp_registry, mcp_registry_oauth
 from .agent import SlackAgent
 from .bot import _slack_client, post_agent_reply, run_bot, run_manual_brief
-from .catalog import CATALOG
+from .managed_runtime import enqueue_routine
+from .catalog import CATALOG, PROVIDER_LOGOS
 from .composio_photos import finish_google_photos, start_google_photos
 from .config import ConfigError, Settings
 from .connections import PROVIDERS, ConnectionStore
 from .google_login import GoogleLogin
 from .mcp_connections import ACCOUNTS, SERVICES, MCPConnections
-from .routines import SAVED_ROUTINES
+from .routines import AgentRoutine, MORNING_BRIEF, SAVED_ROUTINES
 from .sources import SourceUnavailable
 from .state import State
+from .usage import PERIODS, usage_report
 
 
 LOGGER = logging.getLogger(__name__)
@@ -32,6 +36,7 @@ def create_dashboard(
     dashboard_alias: str = "",
 ) -> Flask:
     app = Flask(__name__)
+    app.jinja_env.globals["provider_logos"] = PROVIDER_LOGOS
     google_login = GoogleLogin(mcp) if mcp else None
     origins = {urlsplit(origin).netloc.lower(): origin for origin in (dashboard_url, dashboard_alias) if origin}
     app.config.update(
@@ -66,8 +71,13 @@ def create_dashboard(
 
     @app.after_request
     def response_headers(response):
+        if request.endpoint in {"github_register", "github_registered", "github_install",
+                                "github_installed", "github_sign_in", "github_callback"}:
+            LOGGER.info("GitHub setup %s returned HTTP %s (owner session: %s)",
+                        request.endpoint, response.status_code, g.get("owner", False))
+        form_action = "'self' https://github.com" if getattr(g, "github_registration_form", False) else "'self'"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+            f"default-src 'self'; frame-ancestors 'none'; form-action {form_action}; base-uri 'none'"
         )
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -79,7 +89,8 @@ def create_dashboard(
     def template_csrf():
         if "csrf" not in session:
             session["csrf"] = secrets.token_urlsafe(32)
-        return {"csrf": session["csrf"], "slack_workspace_url": settings.slack_workspace_url}
+        return {"csrf": session["csrf"], "memory_available": mcp is not None, "slack_workspace_url": settings.slack_workspace_url,
+                "managed_runtime": settings.openai_agent_runtime == 'managed'}
 
     @app.template_filter("local_time")
     def local_time(value):
@@ -168,6 +179,8 @@ def create_dashboard(
         ]
         connected = mcp.connected() if mcp else None
         access = mcp.snapshot() if mcp else {}
+        slack_enabled = mcp.enabled() if mcp else False
+        github = mcp.github_overview() if mcp else None
         scope_current = {key: mcp.scope_current(key) for key in SERVICES} if mcp else {}
         cards = []
         for entry in CATALOG.values():
@@ -178,16 +191,37 @@ def create_dashboard(
             status = ("Connected · paused" if paused else "Connected") if authorized else (
                 "Available" if ready else "Setup required"
             )
+            if entry.key == "github" and github and not authorized:
+                status = github["stage"] or ("App registered" if github["registered"] else status)
             cards.append({**vars(entry), "connected": authorized, "status": status, "unavailable": not ready})
+        if mcp:
+            for key, remote in mcp.custom_remotes().items():
+                cards.append({
+                    "key": key, "name": remote["title"], "category": "Custom MCP",
+                    "description": remote["description"], "search": remote["name"], "connected": True,
+                    "status": "Connected" if key in access else "Connected · paused",
+                    "href": url_for("custom_mcp_manage", key=key),
+                    "endpoint": remote["url"],
+                })
+        priorities = {"github": 0, "calendar": 1, "todoist": 2, "notion": 3, "google": 4}
+        cards.sort(key=lambda card: (priorities.get(card["key"], 5), not card["connected"]))
         account_info = CATALOG.get(selected_account)
+        github_attention = bool(github and not github["login"] and github["stage"] in {
+            "Action needed", "Awaiting GitHub authorization",
+        })
         return render_template(
             "connections.html", rows=rows, selected=selected, providers=PROVIDERS, accounts=ACCOUNTS,
-            services=SERVICES, mcp_enabled=mcp.enabled() if mcp else False,
+            services=SERVICES, mcp_enabled=slack_enabled,
             mcp_connected=connected, mcp_access=access, mcp_scope_current=scope_current,
             catalog=cards, view=view, selected_account=selected_account,
             selected_setup_account=(account_info.setup_account or account_info.key) if account_info else None,
             callback_uri=(g.dashboard_origin + url_for("mcp_callback", account="google")) if g.dashboard_origin else "",
             google_setup=connected is not None and "google" in connected and not g.google_subject and g.dashboard_origin,
+            github=github,
+            github_attention=github_attention,
+            approval=mcp.latest_approval() if mcp and agent and slack_enabled and not selected_account and not selected else None,
+            slack_configured=bool(settings.slack_bot_token and settings.slack_app_token and settings.slack_user_id),
+            github_origin=(dashboard_alias or dashboard_url) if selected_account == "github" else "",
         )
 
     def catalog_return(account: str):
@@ -200,10 +234,319 @@ def create_dashboard(
     def manage(account: str):
         return redirect(url_for("index", tab="manage", account=account), code=303)
 
+    @app.post("/agent/github/register")
+    def github_register():
+        if mcp is None:
+            abort(404)
+        if mcp.github_app():
+            return manage("github")
+        origin = dashboard_alias or dashboard_url
+        if not origin or g.dashboard_origin != origin:
+            flash("Open GitHub setup on the public Connections address.", "error")
+            return manage("github")
+        organization = request.form.get("organization", "").strip()
+        if organization and not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", organization):
+            flash("Enter a valid GitHub organization name.", "error")
+            return manage("github")
+        state = mcp.stash("github:manifest", {"origin": origin}, lifetime=3600)
+        mcp.set_github_setup("Awaiting app registration")
+        session["github_manifest_state"] = state
+        manifest = github_oauth.app_manifest(origin, origin + url_for("github_registered"),
+                                            origin + url_for("github_callback"), origin + url_for("github_installed"))
+        prefix = f"/organizations/{organization}" if organization else ""
+        action = f"{github_oauth.WEB}{prefix}/settings/apps/new?" + urlencode({"state": state})
+        g.github_registration_form = True
+        return render_template("github_register.html", action=action, manifest=manifest)
+
+    def github_pending(session_key: str, purpose: str):
+        if mcp is None:
+            abort(404)
+        state = request.args.get("state", "")
+        saved = session.get(session_key, "")
+        if len(state) != 43 or not secrets.compare_digest(state.encode(), saved.encode()):
+            LOGGER.warning("GitHub %s callback state did not match this browser", purpose)
+            return None
+        pending = mcp.pending(purpose, state)
+        if not pending or pending["origin"] != g.dashboard_origin:
+            LOGGER.warning("GitHub %s callback expired or used a different dashboard origin", purpose)
+            return None
+        session.pop(session_key, None)
+        return mcp.pending(purpose, state, consume=True)
+
+    def github_expired():
+        return render_template("github_setup_error.html"), 400
+
+    def github_failure(error: SourceUnavailable):
+        mcp.set_github_setup("Action needed", str(error))
+        LOGGER.warning("GitHub setup needs attention: %s", error)
+        flash(str(error), "error")
+        return manage("github")
+
+    @app.get("/agent/github/registered")
+    def github_registered():
+        pending = github_pending("github_manifest_state", "github:manifest")
+        if pending is None:
+            return github_expired()
+        try:
+            app_config = mcp.github_app()
+            if not app_config:
+                app_config = github_oauth.register_app(request.args.get("code", ""), pending["origin"])
+                mcp.save_github_app(app_config)
+            return begin_github_install(app_config)
+        except SourceUnavailable as error:
+            return github_failure(error)
+
+    def begin_github_install(config: dict):
+        if config["origin"] != g.dashboard_origin:
+            flash("Open GitHub setup on the registered Connections address.", "error")
+            return manage("github")
+        state = mcp.stash("github:install", {"origin": g.dashboard_origin, "app_id": config["id"]}, lifetime=3600)
+        mcp.set_github_setup("Awaiting GitHub installation")
+        session["github_install_state"] = state
+        target = f'{github_oauth.WEB}/apps/{config["slug"]}/installations/new?' + urlencode({"state": state})
+        return render_template("github_install.html", target=target)
+
+    @app.post("/agent/github/install")
+    def github_install():
+        if mcp is None:
+            abort(404)
+        config = mcp.github_app()
+        if not config:
+            return manage("github")
+        return begin_github_install(config)
+
+    @app.get("/agent/github/installed")
+    def github_installed():
+        if not mcp:
+            abort(404)
+        if not request.args.get("state"):
+            # GitHub can return without state when the app is managed directly on GitHub.
+            # Offer a fresh owner-initiated OAuth flow; never trust the installation ID.
+            return redirect(url_for("index", tab="manage", account="github", github_finish=1), code=303)
+        pending = github_pending("github_install_state", "github:install")
+        if pending is None:
+            return github_expired()
+        config = mcp.github_app()
+        if not config or config["id"] != pending["app_id"]:
+            abort(400)
+        if request.args.get("setup_action") == "request":
+            return github_failure(SourceUnavailable(
+                "GitHub requires an organization owner to approve the installation. Sign in after approval."
+            ))
+        # Installation redirect fields are untrusted. OAuth validates the actual repositories through GitHub REST.
+        return begin_github_sign_in(config)
+
+    @app.post("/agent/github/sign-in")
+    def github_sign_in():
+        if not mcp:
+            abort(404)
+        app_config = mcp.github_app()
+        if not app_config or app_config["origin"] != g.dashboard_origin:
+            flash("Open GitHub sign-in on the registered Connections address.", "error")
+            return manage("github")
+        return begin_github_sign_in(app_config)
+
+    def begin_github_sign_in(config: dict):
+        redirect_uri = g.dashboard_origin + url_for("github_callback")
+        # Bind the redirect to this browser and keep the verifier in encrypted server-side storage.
+        verifier = secrets.token_urlsafe(48)
+        state = mcp.stash("github:oauth", {"origin": g.dashboard_origin, "app_id": config["id"],
+                                            "verifier": verifier, "redirect_uri": redirect_uri})
+        try:
+            target = github_oauth.authorize(config, redirect_uri, state, verifier)
+        except SourceUnavailable as error:
+            mcp.pending("github:oauth", state, consume=True)
+            return github_failure(error)
+        session["github_oauth_state"] = state
+        mcp.set_github_setup("Awaiting GitHub authorization")
+        return render_template("oauth_continue.html", provider="GitHub", target=target)
+
+    @app.get("/agent/github/oauth/callback")
+    def github_callback():
+        pending = github_pending("github_oauth_state", "github:oauth")
+        if pending is None:
+            return github_expired()
+        try:
+            config = mcp.github_app()
+            code = request.args.get("code", "")
+            if request.args.get("error") or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", code):
+                raise SourceUnavailable("GitHub sign-in ended or expired. Start again from Connections.")
+            if not config or config["id"] != pending["app_id"]:
+                raise SourceUnavailable("The GitHub App changed. Sign in again.")
+            mcp.set_github_setup("Verifying repository access")
+            mcp.finish_github(config, code, pending["verifier"], pending["redirect_uri"])
+            mcp.set_github_setup("Connected")
+            flash("GitHub connected. Review repository access and enable GitHub for Slack.", "success")
+        except SourceUnavailable as error:
+            return github_failure(error)
+        return manage("github")
+
+    @app.post("/agent/github/repositories")
+    def github_repositories():
+        if mcp is None:
+            abort(404)
+        try:
+            mcp.refresh_github_repositories()
+            flash("Repository access updated from GitHub.", "success")
+        except SourceUnavailable as error:
+            flash(str(error), "error")
+        return manage("github")
+
+    @app.get("/connections/custom")
+    def custom_mcp():
+        if mcp is None:
+            abort(404)
+        query = request.args.get("q", "").strip()
+        entries, next_cursor = [], ""
+        searched = False
+        if query:
+            try:
+                entries, next_cursor = mcp_registry.search(query, request.args.get("cursor", ""))
+                searched = True
+            except SourceUnavailable as error:
+                flash(str(error), "error")
+        return render_template("custom_mcp.html", view="search", query=query, entries=entries,
+                               next_cursor=next_cursor, searched=searched)
+
+    @app.get("/connections/custom/setup")
+    def custom_mcp_setup():
+        if mcp is None:
+            abort(404)
+        try:
+            remote = mcp_registry.select(request.args.get("server", ""), request.args.get("remote", -1, type=int))
+        except SourceUnavailable as error:
+            flash(str(error), "error")
+            return redirect(url_for("custom_mcp"), code=303)
+        callback = g.dashboard_origin + url_for("custom_mcp_callback") if g.dashboard_origin else ""
+        return render_template("custom_mcp.html", view="setup", remote=remote, callback=callback,
+                               selection=mcp.stash("custom-mcp:selection", remote))
+
+    @app.post("/connections/custom/connect")
+    def custom_mcp_connect():
+        if mcp is None:
+            abort(404)
+        remote = mcp.pending("custom-mcp:selection", request.form.get("selection", ""))
+        if not remote:
+            flash("The server selection expired. Search for it again.", "error")
+            return redirect(url_for("custom_mcp"), code=303)
+        try:
+            method = request.form.get("method")
+            if method == "api_key":
+                token = mcp_registry.validate_token(request.form.get("api_key", "").strip())
+                mcp.connect_custom(remote, {"access_token": token, "expires": None})
+                flash("MCP server connected. Enable it to start using its tools in Slack.", "success")
+                return redirect(url_for("custom_mcp_manage", key=remote["key"]), code=303)
+            if method != "oauth":
+                abort(400)
+            if not g.dashboard_origin:
+                raise SourceUnavailable("OAuth needs the dashboard’s public URL.")
+            state = secrets.token_urlsafe(32)
+            callback = g.dashboard_origin + url_for("custom_mcp_callback")
+            target, oauth = mcp_registry_oauth.start(
+                remote, callback, state, request.form.get("client_id", "").strip(),
+                request.form.get("client_secret", "").strip(),
+            )
+            session["custom_mcp_oauth"] = {"state": state, "key": mcp.stash("custom-mcp:oauth", {
+                "remote": remote, "oauth": oauth,
+            })}
+            return render_template("oauth_continue.html", provider=remote["title"], target=target)
+        except SourceUnavailable as error:
+            flash(str(error), "error")
+            return redirect(url_for("custom_mcp_setup", server=remote["name"], remote=remote["index"]), code=303)
+
+    @app.get("/connections/custom/oauth/callback")
+    def custom_mcp_callback():
+        if mcp is None:
+            abort(404)
+        browser = session.get("custom_mcp_oauth")
+        received_state = request.args.get("state", "")
+        if not browser or not secrets.compare_digest(received_state.encode(), browser["state"].encode()):
+            abort(400)
+        session.pop("custom_mcp_oauth")
+        pending = mcp.pending("custom-mcp:oauth", browser["key"], consume=True)
+        if not pending or pending["oauth"]["callback"] != g.dashboard_origin + url_for("custom_mcp_callback"):
+            abort(400)
+        remote = pending["remote"]
+        try:
+            code = request.args.get("code", "")
+            issuer = request.args.get("iss")
+            expected_issuer = pending["oauth"].get("provider", {}).get("issuer")
+            if request.args.get("error") or not code or len(code) > 8192 or (issuer and issuer != expected_issuer):
+                raise SourceUnavailable("OAuth authorization was declined or expired.")
+            mcp.connect_custom(remote, mcp_registry_oauth.exchange(pending["oauth"], code=code))
+        except SourceUnavailable as error:
+            flash(str(error), "error")
+            return redirect(url_for("custom_mcp_setup", server=remote["name"], remote=remote["index"]), code=303)
+        flash("MCP server connected. Enable it to start using its tools in Slack.", "success")
+        return redirect(url_for("custom_mcp_manage", key=remote["key"]), code=303)
+
+    @app.get("/connections/custom/manage/<key>")
+    def custom_mcp_manage(key):
+        remote = mcp.custom_remote(key) if mcp else None
+        if not remote:
+            abort(404)
+        return render_template("custom_mcp.html", view="manage", remote=remote, enabled=key in mcp.snapshot())
+
+    @app.post("/connections/custom/manage/<key>/<action>")
+    def custom_mcp_access(key, action):
+        if not mcp or not mcp.custom_remote(key) or action not in {"allow", "pause", "disconnect"}:
+            abort(404)
+        if action == "disconnect":
+            mcp.disconnect(key)
+            flash("Custom MCP server disconnected.", "success")
+            return redirect(url_for("index", tab="manage"), code=303)
+        try:
+            mcp.set_access(key, action == "allow")
+        except SourceUnavailable as error:
+            flash(str(error), "error")
+        return redirect(url_for("custom_mcp_manage", key=key), code=303)
+
+    @app.route('/memory', methods=['GET', 'POST'])
+    def personal_memory():
+        if mcp is None:
+            abort(404)
+        if request.method == 'POST':
+            try:
+                mcp.memory.set_preference(request.form.get('name', ''),
+                    '' if request.form.get('action') == 'forget' else request.form.get('value', ''))
+                flash('Saved preferences updated.', 'success')
+            except SourceUnavailable as error:
+                flash(str(error), 'error')
+            return redirect(url_for('personal_memory'), code=303)
+        return render_template('memory.html', preferences=mcp.memory.preferences())
+
+    @app.get('/managed-runs')
+    def managed_runs():
+        if mcp is None:
+            abort(404)
+        names = {routine.id: routine.name for routine in mcp.routines.list()}
+        names['morning_brief'] = MORNING_BRIEF.name
+        return render_template('managed_runs.html', history=[
+            ('Slack conversation' if scope.startswith('dm:') else names.get(scope[8:], 'Saved routine'), current, updated)
+            for scope, current, updated in mcp.managed.history()
+        ])
+
+    @app.get("/usage")
+    def usage_dashboard():
+        view = request.args.get("view", "activity")
+        days = request.args.get("days", 30, type=int)
+        page = request.args.get("page", 1, type=int)
+        if view not in {"activity", "costs"} or days not in PERIODS or page < 1:
+            abort(400)
+        report = usage_report(connections.state, settings.timezone, datetime.now(UTC), days, page,
+                              activity=view == "activity")
+        return render_template(
+            "usage.html", view=view, report=report, periods=PERIODS, timezone=settings.timezone.key,
+            provider_names={**{key: service.name for key, service in SERVICES.items()},
+                            **{key: remote["title"] for key, remote in (mcp.custom_remotes().items() if mcp else ())}},
+        )
+
     @app.get("/automations")
     @app.get("/automations/<routine>")
     def automations(routine: str | None = None):
-        if routine and routine not in SAVED_ROUTINES:
+        custom = mcp.routines.list() if mcp else []
+        selected = next((item for item in custom if item.id == routine), None)
+        if routine and routine not in SAVED_ROUTINES and selected is None:
             abort(404)
         saved = SAVED_ROUTINES["morning_brief"]
         state = connections.state
@@ -224,25 +567,92 @@ def create_dashboard(
             frequency = ", ".join(weekdays[day] for day in sorted(settings.brief_days))
         clock = settings.brief_time.strftime("%-I:%M %p").replace("AM", "a.m.").replace("PM", "p.m.")
         zone = settings.timezone.key
-        zone_label = datetime.now(settings.timezone).tzname() or zone
+        zone_label = "IST" if zone in {"Asia/Kolkata", "Asia/Calcutta"} else zone
         automation = {
             "id": "morning_brief", "name": saved.name, "description": saved.description,
             "schedule": f"{frequency} at {clock} {zone_label}", "timezone": zone,
             "destination": "Your Slack DM", "owner": "You", "status": "Paused" if paused else "Active",
             "paused": paused, "usage": delivered, "last_run": history[0]["date"] if history else "Never",
         }
-        return render_template("automations.html", automation=automation, history=history,
-                               selected_routine=bool(routine), run_id=secrets.token_urlsafe(18))
+        automations = [automation]
+        for item in custom:
+            runs = mcp.routines.history(item.id)
+            entry = {
+                "id": item.id, "name": item.name, "description": "Agent routine",
+                "schedule": item.schedule(), "destination": item.target(), "owner": "You",
+                "status": "Paused" if item.paused else "Active", "paused": item.paused,
+                "usage": sum(status == "sent" for _, status, _ in runs),
+                "last_run": local_time(runs[0][2]) if runs else "Never",
+            }
+            automations.append(entry)
+            if item.id == routine:
+                automation = entry
+                history = [{"kind": "Private preview" if key.startswith("preview:") else "Scheduled",
+                            "date": local_time(stamp), "status": status} for key, status, stamp in runs]
+        return render_template("automations.html", automation=automation, automations=automations, history=history,
+                               selected_routine=bool(routine), definition=selected, can_create=mcp is not None,
+                               run_id=secrets.token_urlsafe(18))
+
+    @app.route("/automations/edit", defaults={"routine": ""}, methods=["GET", "POST"])
+    @app.route("/automations/edit/<routine>", methods=["GET", "POST"])
+    def edit_routine(routine):
+        if not mcp:
+            abort(404)
+        current = mcp.routines.get(routine) if routine else None
+        if routine and not current:
+            abort(404)
+        if request.method == "POST":
+            try:
+                if current and request.form.get("revision") != current.revision:
+                    raise SourceUnavailable("This routine changed. Review its current settings before saving.")
+                definition = AgentRoutine.draft(
+                    name=request.form.get("name", ""), instructions=request.form.get("instructions", ""),
+                    days=[int(day) for day in request.form.getlist("days") if day in "0123456" and len(day) == 1],
+                    start=request.form.get("start", ""), deadline=request.form.get("deadline", ""),
+                    timezone=request.form.get("timezone", ""), destination=request.form.get("destination", ""),
+                    current=current,
+                )
+                definition = replace(definition, connections=tuple(sorted(mcp.snapshot())))
+                mcp.routines.save(definition, current.revision if current else None)
+            except SourceUnavailable as error:
+                flash(str(error), "error")
+            else:
+                flash("Routine saved.", "success")
+                return redirect(url_for("automations", routine=definition.id), code=303)
+        return render_template("routine_form.html", routine=current, timezone=settings.timezone.key)
 
     @app.post("/automations/<routine>/<action>")
     def automation_action(routine: str, action: str):
-        if routine not in SAVED_ROUTINES or action not in {"run", "pause", "resume"}:
+        if action not in {"run", "pause", "resume"}:
             abort(404)
+        if routine not in SAVED_ROUTINES:
+            custom = mcp.routines.get(routine) if mcp else None
+            if not custom:
+                abort(404)
+            if action == "run":
+                run_id = request.form.get("run_id", "")
+                if not re.fullmatch(r"[A-Za-z0-9_-]{24}", run_id):
+                    abort(400)
+                if agent and mcp.enabled() and (enqueue_routine(agent, routine, run_id)
+                        if settings.openai_agent_runtime == 'managed' else mcp.routines.enqueue(custom, run_id)):
+                    flash("A private preview was queued for your Slack DM.", "success")
+                else:
+                    flash("Could not queue a new preview. Check that the Slack agent is enabled.", "error")
+            else:
+                mcp.routines.pause(routine, action == "pause")
+                flash("Routine paused." if action == "pause" else "Routine resumed.", "success")
+            return redirect(url_for("automations", routine=routine), code=303)
         state = connections.state
         if action == "run":
             run_id = request.form.get("run_id", "")
             if not re.fullmatch(r"[A-Za-z0-9_-]{24}", run_id):
                 abort(400)
+            if settings.openai_agent_runtime == 'managed':
+                if agent and mcp and enqueue_routine(agent, routine, run_id):
+                    flash('Morning brief queued for your Slack DM.', 'success')
+                else:
+                    flash('This run could not be queued. Check the Slack agent and run history.', 'error')
+                return redirect(url_for('automations', routine=routine), code=303)
             try:
                 settings.require_slack()
                 result = run_manual_brief(_slack_client(settings), settings, state, connections, run_id)
@@ -280,6 +690,8 @@ def create_dashboard(
             mcp.set_access(service, action == "allow")
         except SourceUnavailable as error:
             flash(str(error), "error")
+        if request.form.get("return_to") == "connections":
+            return redirect(url_for("index"), code=303)
         selected = catalog_return(SERVICES[service].account)
         return manage(service if selected == SERVICES[service].account and service in CATALOG else selected)
 
@@ -292,7 +704,13 @@ def create_dashboard(
             if action == "disconnect":
                 mcp.disconnect(account)
                 session.pop("mcp_oauth_" + account, None)
+                if account == "github":
+                    session.pop("github_oauth_state", None)
+                    session.pop("github_install_state", None)
+                    mcp.set_github_setup("")
                 flash(f"{ACCOUNTS[account].name} disconnected from the agent.", "success")
+            elif account == "github":
+                raise SourceUnavailable("Use Sign in with GitHub on the Connections page.")
             elif account == "googlephotos":
                 if not g.dashboard_origin:
                     raise SourceUnavailable("Configure the public dashboard URL before connecting an account.")
@@ -343,7 +761,7 @@ def create_dashboard(
 
     @app.get("/agent/oauth/<account>/callback")
     def mcp_callback(account):
-        if mcp is None or account not in ACCOUNTS or ACCOUNTS[account].api_token_url:
+        if mcp is None or account == "github" or account not in ACCOUNTS or ACCOUNTS[account].api_token_url:
             abort(404)
         nonce = request.args.get("state", "")
         if account == "google" and google_login and g.dashboard_origin == dashboard_url and len(nonce) == 43:
@@ -382,7 +800,7 @@ def create_dashboard(
         except SourceUnavailable as error:
             return render_template("approval.html", result=str(error)), 410
         try:
-            post_agent_reply(_slack_client(settings), channel, thread, reply)
+            post_agent_reply(_slack_client(settings), channel, thread, reply, agent=agent)
         except Exception as error:
             LOGGER.warning("Web approval result could not be posted to Slack (%s)", type(error).__name__)
         return render_template("approval.html", result=reply.text, next_review=reply.review_url)

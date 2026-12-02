@@ -1,0 +1,31 @@
+{% extends 'base.html' %}
+{% block title %}Memory · Promotheus{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ url_for('static', filename='catalog.css') }}">{% endblock %}
+{% block content %}
+<main class="shell catalog-main">
+  <header class="catalog-intro"><h1>Memory</h1><p>Manage the preferences Promotheus can reuse in new private Slack threads.</p></header>
+  {% for category, message in get_flashed_messages(with_categories=true) %}
+  <p class="notice {{ category }}" role="{{ 'alert' if category == 'error' else 'status' }}">{{ message }}</p>
+  {% endfor %}
+  <section class="catalog-section"><div class="catalog-heading"><h2>Saved preferences</h2></div>
+    {% for preference in preferences %}
+    <form class="catalog-panel editor" method="post">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="name" value="{{ preference.name }}">
+      <label for="preference-{{ loop.index }}">{{ preference.name }}</label>
+      <textarea id="preference-{{ loop.index }}" name="value" maxlength="1000" rows="2" required>{{ preference.value }}</textarea>
+      <div class="action-bar"><button class="button" name="action" value="save">Save</button>
+      <button class="button danger" name="action" value="forget" formnovalidate>Forget</button></div>
+    </form>
+    {% else %}<p class="catalog-empty">No saved preferences yet.</p>{% endfor %}
+  </section>
+  <section class="catalog-section"><div class="catalog-heading"><h2>Add a preference</h2></div>
+    <form class="catalog-panel editor" method="post">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label for="preference-name">Name</label><input id="preference-name" name="name" maxlength="80" required>
+      <label for="preference-value">Value</label><textarea id="preference-value" name="value" maxlength="1000" rows="2" required></textarea>
+      <button class="button primary" name="action" value="save">Save preference</button>
+    </form>
+  </section>
+</main>
+{% endblock %}

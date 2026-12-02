@@ -1,35 +1,55 @@
 {% extends "base.html" %}
-{% macro icon(card) %}
-  <span class="catalog-mark {{ card.theme | default('mint', true) }}" aria-hidden="true">{{ card.monogram | default(card.name[:2], true) }}</span>
-{% endmacro %}
 {% macro provider_card(card) %}
+  {% set ready = card.connected and card.key in services %}
+  {% set allowed = card.key in mcp_access %}
+  {% set needs_attention = card.key == 'github' and github_attention %}
+  {% set target = url_for('index', tab='manage', account=card.key, github_finish=1) if needs_attention
+                   else url_for('index', tab='manage', account=card.key) %}
   <article class="catalog-card" data-catalog-card data-category="{{ card.category }}"
            data-search="{{ card.name }} {{ card.category }} {{ card.description }} {{ card.search | default('') }}">
-    <div class="catalog-card-top">
-      {{ icon(card) }}
-      <a class="catalog-add" href="{{ url_for('index', tab='manage', account=card.key) }}"
-         aria-label="{{ ('View setup for ' if card.unavailable else 'Connect ') ~ card.name }}" title="{{ 'View setup' if card.unavailable else 'Connect' }}">
-        <span aria-hidden="true">+</span>
-      </a>
-    </div>
-    <h3>{{ card.name }}</h3>
+    <header class="catalog-card-top">
+      {{ provider_icon(card.key) }}
+      <div class="catalog-card-identity">
+        <h3>{{ card.name }}</h3><small>{{ card.auth or card.category }}</small>
+      </div>
+      <span class="status-badge {{ 'is-success' if card.connected else 'is-warning' if needs_attention else '' }}">
+        {{ ui_icon('check_circle' if card.connected else 'warning' if needs_attention else 'link') }}
+        {{ 'Connected' if card.connected else 'Needs attention' if needs_attention
+           else card.status if card.status != 'Available' else 'Not connected' }}
+      </span>
+    </header>
     <p>{{ card.description }}</p>
-    <div class="catalog-card-meta">
-      <span>{{ card.category }}</span>
-      {% if card.unavailable %}<span class="catalog-needed">{{ card.status | default('Setup required', true) }}</span>
-      {% elif card.auth %}<span>{{ card.auth }}</span>{% endif %}
-    </div>
+    <footer class="catalog-card-actions">
+      {% if ready %}
+        <form method="post" action="{{ url_for('mcp_access', service=card.key, action='pause' if allowed else 'allow') }}">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="return_to" value="connections">
+          <button class="catalog-switch" type="submit"
+                  aria-label="{{ 'Pause' if allowed else 'Enable' }} {{ card.name }} in Slack">
+            <span class="catalog-switch-track {{ 'is-on' if allowed }}" aria-hidden="true"></span>
+            <span>{{ 'Enabled for Slack' if allowed and mcp_enabled else 'Allowed · agent paused' if allowed else 'Paused for Slack' }}</span>
+          </button>
+        </form>
+      {% else %}
+        <small>{{ card.category }}</small>
+      {% endif %}
+      <a class="button {{ 'primary' if needs_attention else '' }}" href="{{ target }}"
+         aria-label="{{ 'Manage' if card.connected else 'Finish GitHub sign-in' if needs_attention else 'Set up' }}{% if not needs_attention %} {{ card.name }}{% endif %}">
+        {{ 'Manage' if card.connected else 'Finish sign-in' if needs_attention else 'View setup' if card.unavailable else 'Connect' }}
+        {{ ui_icon('arrow_outward') }}
+      </a>
+    </footer>
   </article>
 {% endmacro %}
 {% macro connected_card(card) %}
-  <a class="catalog-connected-card" href="{{ url_for('index', tab='manage', account=card.key) }}"
-     aria-label="Manage {{ card.name }}" data-connected-card data-category="{{ card.category }}"
-     data-search="{{ card.name }} {{ card.category }} {{ card.description }} {{ card.search | default('') }}">
-    {{ icon(card) }}
+  <a class="catalog-connected-card" href="{{ card.href or url_for('index', tab='manage', account=card.key) }}"
+     aria-label="Manage {{ card.name }}">
+    {{ provider_icon(card.key) }}
     <span><strong>{{ card.name }}</strong><small>{{ card.status | default('Connected', true) }}</small></span>
-    <span class="catalog-arrow" aria-hidden="true">↗</span>
+    {{ ui_icon('arrow_outward') }}
   </a>
 {% endmacro %}
+
 {% block head %}
   <link rel="stylesheet" href="{{ url_for('static', filename='catalog.css') }}">
   <script defer src="{{ url_for('static', filename='catalog.js') }}"></script>
@@ -40,21 +60,24 @@
 {% set active_view = 'manage' if selected or selected_account or mcp_connected is none else view | default('discover') %}
 {% set cards = catalog | default([]) %}
 {% set connected_cards = cards | selectattr('connected') | list %}
-{% set available_cards = cards | rejectattr('connected') | list %}
+{% set workspace_cards = cards | rejectattr('endpoint', 'defined') | list %}
+{% set custom_cards = cards | selectattr('endpoint', 'defined') | list %}
 <main class="shell catalog-main" id="connections-main">
-  <div class="catalog-banner">
+  <header class="catalog-banner">
     <div class="catalog-intro">
       <h1>Connections</h1>
-      <p>Connect apps and manage what Promotheus can use in Slack.</p>
+      <p>Connect tools, manage Slack access, and authorize custom MCP servers.</p>
     </div>
     {% if mcp_connected is not none %}
-      <a class="catalog-agent-status {{ 'is-on' if mcp_enabled }}" href="{{ url_for('index', tab='manage') }}#agent">
-        <span class="catalog-indicator" aria-hidden="true"></span>
-        <span>Slack agent {{ 'enabled' if mcp_enabled else 'paused' }}</span>
-        <span aria-hidden="true">↗</span>
-      </a>
+      <div class="catalog-banner-actions">
+        <a class="catalog-agent-status {{ 'is-on' if mcp_enabled }}" href="{{ url_for('index', tab='manage') }}#agent">
+          <span class="catalog-indicator" aria-hidden="true"></span>
+          Slack agent {{ 'enabled' if mcp_enabled else 'paused' }}
+        </a>
+        <a class="button primary" href="{{ url_for('custom_mcp') }}">{{ ui_icon('add') }} Add custom MCP</a>
+      </div>
     {% endif %}
-  </div>
+  </header>
   {% if mcp_connected is not none %}
     <nav class="catalog-tabs" aria-label="Connections views">
       <a href="{{ url_for('index') }}" {% if active_view == 'discover' %}aria-current="page"{% endif %}>Discover</a>
@@ -77,6 +100,23 @@
         </form>
       </section>
     {% endif %}
+    {% if github_attention and not selected_account and not selected %}
+      <section class="catalog-notice is-error" aria-labelledby="github-attention-title">
+        {{ ui_icon('error' if github.notice else 'warning') }}
+        <div>
+          <h2 id="github-attention-title">GitHub · {{ github.stage }}</h2>
+          <p>{{ github.notice or 'Finish signing in to verify repository access.' }}</p>
+        </div>
+        <a class="button primary" href="{{ url_for('index', tab='manage', account='github', github_finish=1) }}">Finish GitHub sign-in</a>
+      </section>
+    {% endif %}
+    {% if approval %}
+      <section class="catalog-notice is-warning" aria-labelledby="pending-approval-title">
+        {{ ui_icon('lock') }}
+        <div><h2 id="pending-approval-title">Action awaiting approval</h2><p>{{ approval[1] }}</p></div>
+        <a class="button" href="{{ url_for('web_approval', approval=approval[0]) }}">Review action {{ ui_icon('arrow_outward') }}</a>
+      </section>
+    {% endif %}
 
     {% if mcp_connected is none or selected %}
       {% include 'legacy_connections.html' %}
@@ -85,21 +125,17 @@
     {% elif active_view == 'manage' %}
       {% include 'connection_management.html' %}
     {% else %}
-      {% if connected_cards %}
-        <section class="catalog-section" data-connected-section aria-labelledby="connected-heading">
+      <dl class="catalog-metrics">
+        <div><dt>Connected accounts</dt><dd>{{ mcp_connected | length }}</dd></div>
+        <div><dt>Enabled for Slack</dt><dd>{{ mcp_access | length if mcp_enabled else 0 }}</dd></div>
+        <div><dt>Needs attention</dt><dd class="{{ 'has-attention' if github_attention }}"> {{ 1 if github_attention else 0 }}</dd></div>
+      </dl>
+      <div data-browse>
+        <section class="catalog-section" aria-labelledby="browse-heading">
           <div class="catalog-heading">
-            <h2 id="connected-heading">Connected <span data-connected-count>{{ connected_cards | length }}</span></h2>
-            <a href="{{ url_for('index', tab='manage') }}">Manage connections <span aria-hidden="true">↗</span></a>
+            <h2 id="browse-heading">Workspace integrations</h2>
+            <span class="catalog-policy">{{ ui_icon('lock') }} Writes require approval</span>
           </div>
-          <div class="catalog-connected">{% for card in connected_cards %}{{ connected_card(card) }}{% endfor %}</div>
-        </section>
-      {% endif %}
-      <section class="catalog-section" data-browse aria-labelledby="browse-heading">
-        <div class="catalog-heading">
-          <h2 id="browse-heading">Browse apps</h2>
-          <p data-catalog-count aria-live="polite">{{ available_cards | length }} available</p>
-        </div>
-        {% if cards %}
           <div class="catalog-controls" data-catalog-controls hidden>
             <label class="catalog-search">
               <span class="catalog-search-icon" aria-hidden="true"></span>
@@ -113,14 +149,51 @@
               {% endfor %}
             </div>
           </div>
-          <div class="catalog-grid">{% for card in available_cards %}{{ provider_card(card) }}{% endfor %}</div>
-          <p class="catalog-empty" data-catalog-empty {% if available_cards %}hidden{% endif %}>
-            {{ 'No apps match your search.' if available_cards else 'All catalog apps are connected.' }}
-          </p>
-        {% else %}
-          <p class="catalog-empty">The catalog is unavailable.</p>
-        {% endif %}
-      </section>
+          <div class="catalog-grid">
+            {% for card in workspace_cards %}
+              {{ provider_card(card) }}
+              {% if loop.first and slack_configured %}
+                <article class="catalog-card" data-catalog-card data-category="Communication" data-search="Slack communication messaging">
+                  <header class="catalog-card-top">
+                    {{ provider_icon('slack') }}
+                    <div class="catalog-card-identity"><h3>Slack</h3><small>Workspace</small></div>
+                    <span class="status-badge {{ 'is-success' if mcp_enabled }}">{{ ui_icon('forum') }} {{ 'Agent enabled' if mcp_enabled else 'Agent paused' }}</span>
+                  </header>
+                  <p>Ask Promotheus to research, draft, or run a routine from a Slack DM.</p>
+                  <footer class="catalog-card-actions">
+                    <a href="{{ url_for('index', tab='manage') }}#agent">Manage access</a>
+                    <a class="button" href="{{ slack_workspace_url }}">Open in Slack {{ ui_icon('arrow_outward') }}</a>
+                  </footer>
+                </article>
+              {% endif %}
+            {% endfor %}
+          </div>
+        </section>
+        <section class="catalog-section" data-custom-section aria-labelledby="custom-heading">
+          <div class="catalog-heading">
+            <h2 id="custom-heading">Custom MCP servers</h2>
+            <a class="button" href="{{ url_for('custom_mcp') }}">{{ ui_icon('add') }} Browse MCP Registry</a>
+          </div>
+          {% if custom_cards %}
+            <div class="catalog-list">
+              {% for card in custom_cards %}
+                <a class="catalog-list-link mcp-catalog-row" href="{{ card.href }}" data-catalog-card
+                   data-category="{{ card.category }}" data-search="{{ card.name }} {{ card.search }} {{ card.description }} {{ card.endpoint }}">
+                  {{ provider_icon(card.key) }}
+                  <span><strong>{{ card.name }}</strong><code>{{ card.endpoint }}</code></span>
+                  <span class="status-badge {{ 'is-success' if card.key in mcp_access and mcp_enabled }}">
+                    {{ 'Enabled in Slack' if card.key in mcp_access and mcp_enabled else 'Connected · paused' }}
+                  </span>
+                  {{ ui_icon('arrow_outward') }}
+                </a>
+              {% endfor %}
+            </div>
+          {% else %}
+            <p class="catalog-empty">Connect a hosted server from the official MCP Registry.</p>
+          {% endif %}
+        </section>
+        <p class="catalog-empty" data-catalog-empty hidden>No apps or servers match this search.</p>
+      </div>
     {% endif %}
   </div>
 </main>

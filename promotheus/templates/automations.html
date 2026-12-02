@@ -3,12 +3,12 @@
 {% block head %}<link rel="stylesheet" href="{{ url_for('static', filename='catalog.css') }}">{% endblock %}
 {% block body_class %}catalog-page{% endblock %}
 {% block skip_link %}<a class="catalog-skip" href="#automations-main">Skip to automations</a>{% endblock %}
-{% macro routine_status() %}
+{% macro routine_status(automation) %}
   <span class="automation-status {{ 'is-paused' if automation.paused else 'is-active' }}">
     <span aria-hidden="true"></span>{{ automation.status }}
   </span>
 {% endmacro %}
-{% macro schedule() %}
+{% macro schedule(automation) %}
   {{ automation.schedule }}{% if automation.timezone %}<small>{{ automation.timezone }}</small>{% endif %}
 {% endmacro %}
 {% macro history_label(status) %}
@@ -21,9 +21,10 @@
     <div class="catalog-intro automation-intro">
       {% if selected_routine %}<a class="automation-back" href="{{ url_for('automations') }}"><span aria-hidden="true">←</span> All automations</a>{% endif %}
       <h1>{{ automation.name if selected_routine else 'Automations' }}</h1>
-      {% if selected_routine %}<p>{{ automation.description }}</p>{% endif %}
+      <p>{{ automation.description if selected_routine else 'Manage saved routines, schedules, and run history.' }}</p>
     </div>
-    {% if selected_routine %}{{ routine_status() }}{% endif %}
+    {% if selected_routine %}{{ routine_status(automation) }}
+    {% elif can_create %}<a class="button primary" href="{{ url_for('edit_routine') }}">{{ ui_icon('add') }} New routine</a>{% endif %}
   </div>
 
   <div class="catalog-content automation-content">
@@ -35,20 +36,22 @@
       <section class="catalog-section" aria-labelledby="schedule-heading">
         <div class="catalog-heading"><h2 id="schedule-heading">Saved routines</h2></div>
         <div class="automation-list">
+          {% for automation in automations %}
           <a class="automation-list-row" href="{{ url_for('automations', routine=automation.id) }}" aria-label="Manage {{ automation.name }}">
             <div class="automation-list-title">
               <span class="catalog-mark amber" aria-hidden="true">◷</span>
               <div><h3>{{ automation.name }}</h3><p>{{ automation.description }}</p></div>
             </div>
             <dl class="automation-list-meta">
-              <div><dt>Schedule</dt><dd>{{ schedule() }}</dd></div>
+              <div><dt>Schedule</dt><dd>{{ schedule(automation) }}</dd></div>
               <div><dt>Destination</dt><dd>{{ automation.destination }}</dd></div>
               <div><dt>Successful deliveries</dt><dd>{{ automation.usage }}</dd></div>
               <div><dt>Last run</dt><dd>{{ automation.last_run or 'No runs yet' }}</dd></div>
             </dl>
-            {{ routine_status() }}
+            {{ routine_status(automation) }}
             <span class="automation-list-arrow" aria-hidden="true">↗</span>
           </a>
+          {% endfor %}
         </div>
       </section>
     {% else %}
@@ -56,7 +59,7 @@
         <section class="catalog-panel automation-settings" aria-labelledby="routine-settings-title">
           <h2 id="routine-settings-title">Routine settings</h2>
           <dl>
-            <div><dt>Schedule</dt><dd>{{ schedule() }}</dd></div>
+            <div><dt>Schedule</dt><dd>{{ schedule(automation) }}</dd></div>
             <div><dt>Destination</dt><dd>{{ automation.destination }}</dd></div>
             <div><dt>Successful deliveries</dt><dd>{{ automation.usage }}</dd></div>
             <div><dt>Last run</dt><dd>{{ automation.last_run or 'No runs yet' }}</dd></div>
@@ -66,13 +69,15 @@
             <form method="post" action="{{ url_for('automation_action', routine=automation.id, action='run') }}">
               <input type="hidden" name="csrf" value="{{ csrf }}">
               <input type="hidden" name="run_id" value="{{ run_id }}">
-              <button class="button primary" type="submit">Run now</button>
+              <button class="button primary" type="submit">{{ 'Run private preview' if definition else 'Run now' }}</button>
             </form>
             <form method="post" action="{{ url_for('automation_action', routine=automation.id, action='resume' if automation.paused else 'pause') }}">
               <input type="hidden" name="csrf" value="{{ csrf }}">
               <button class="button" type="submit">{{ 'Resume schedule' if automation.paused else 'Pause schedule' }}</button>
             </form>
+            {% if definition %}<a class="button" href="{{ url_for('edit_routine', routine=automation.id) }}">Edit routine</a>{% endif %}
           </div>
+          {% if definition %}<h3>Instructions</h3><p class="automation-instructions">{{ definition.instructions }}</p>{% endif %}
         </section>
 
         <section class="catalog-panel automation-history" aria-labelledby="routine-history-title">

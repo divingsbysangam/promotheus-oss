@@ -1,0 +1,125 @@
+{% extends 'base.html' %}
+{% block title %}{{ remote.title if remote else 'Add custom MCP' }} · Promotheus{% endblock %}
+{% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='catalog.css') }}">
+{% endblock %}
+{% block body_class %}catalog-page{% endblock %}
+{% block skip_link %}<a class="catalog-skip" href="#connections-main">Skip to connection setup</a>{% endblock %}
+{% block content %}
+<main class="shell catalog-main" id="connections-main">
+  <div class="catalog-banner">
+    <div class="catalog-intro">
+      <a href="{{ url_for('index', tab='manage' if view == 'manage' else 'discover') }}">← Connections</a>
+      <h1>{{ remote.title if remote else 'Add custom MCP' }}</h1>
+      {% if remote %}<p>{{ remote.name }}</p>
+      {% else %}<p>Find a hosted server in the official MCP Registry.</p>{% endif %}
+    </div>
+  </div>
+  <div class="catalog-content custom-mcp">
+    {% for category, message in get_flashed_messages(with_categories=true) %}
+      <p class="notice {{ category }}" role="{{ 'alert' if category == 'error' else 'status' }}">{{ message }}</p>
+    {% endfor %}
+    {% if view == 'search' %}
+      <form class="custom-mcp-search" action="{{ url_for('custom_mcp') }}" method="get" role="search">
+        <label class="catalog-search">
+          <span class="catalog-search-icon" aria-hidden="true"></span>
+          <input name="q" type="search" aria-label="Search MCP Registry" placeholder="Server or publisher name"
+                 value="{{ query }}" minlength="3" maxlength="100" required>
+        </label>
+        <button class="button primary" type="submit">Search</button>
+      </form>
+      {% if entries %}
+        <section class="catalog-section" aria-labelledby="registry-results">
+          <div class="catalog-heading"><h2 id="registry-results">Search results</h2></div>
+          <ul class="custom-mcp-results">
+            {% for entry in entries %}
+              <li class="catalog-panel custom-mcp-result">
+                <div>
+                  <h3>{{ entry.title }}</h3>
+                  <small>{{ entry.name }}</small>
+                  {% if entry.description %}<p>{{ entry.description }}</p>{% endif %}
+                </div>
+                <div class="custom-mcp-endpoints">
+                  {% for endpoint in entry.remotes %}
+                    <a class="button" href="{{ url_for('custom_mcp_setup', server=entry.name, remote=endpoint.index) }}"
+                       aria-label="Set up {{ entry.title }} at {{ endpoint.url }}">
+                      <span aria-hidden="true">+</span> {{ 'Set up' if entry.remotes | length == 1 else endpoint.url }}
+                    </a>
+                  {% else %}
+                    <small>No supported hosted HTTPS endpoint</small>
+                  {% endfor %}
+                </div>
+              </li>
+            {% endfor %}
+          </ul>
+        </section>
+      {% elif searched %}
+        <p class="catalog-empty">No servers to show for “{{ query }}”.</p>
+      {% endif %}
+      {% if next_cursor %}
+        <a class="button" href="{{ url_for('custom_mcp', q=query, cursor=next_cursor) }}">Next results →</a>
+      {% endif %}
+    {% else %}
+      <section class="catalog-panel custom-mcp-info" aria-label="Server details">
+        {% if remote.description %}<p>{{ remote.description }}</p>{% endif %}
+        <dl>
+          <dt>Source</dt><dd>Official MCP Registry</dd>
+          <dt>Server address</dt><dd><code>{{ remote.url }}</code></dd>
+        </dl>
+      </section>
+      {% if view == 'setup' %}
+        <section class="custom-mcp-methods" aria-label="Authentication methods">
+          {% if remote.oauth and callback %}
+          <article class="catalog-panel">
+            <h2>OAuth</h2>
+            <form class="editor" method="post" action="{{ url_for('custom_mcp_connect') }}">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <input type="hidden" name="selection" value="{{ selection }}">
+              <input type="hidden" name="method" value="oauth">
+              <button class="button primary" type="submit">Connect with OAuth</button>
+              <details>
+                <summary>Use a registered OAuth client</summary>
+                <p>Register this redirect URL with the provider, then enter your client credentials.</p>
+                <code>{{ callback }}</code>
+                <label>Client ID <input name="client_id" maxlength="1024" autocomplete="off"></label>
+                <label>Client secret (if required) <input name="client_secret" type="password"
+                       maxlength="4096" autocomplete="off"></label>
+              </details>
+            </form>
+          </article>
+          {% endif %}
+          <article class="catalog-panel">
+            <h2>API key</h2>
+            <form class="editor" method="post" action="{{ url_for('custom_mcp_connect') }}">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <input type="hidden" name="selection" value="{{ selection }}">
+              <input type="hidden" name="method" value="api_key">
+              <label>API key
+                <input name="api_key" type="password" maxlength="8192" autocomplete="off" required>
+              </label>
+              <small>Sent in the {{ remote.header }} header.</small>
+              <button class="button primary" type="submit">Connect with API key</button>
+            </form>
+          </article>
+        </section>
+      {% else %}
+        <section class="catalog-panel custom-mcp-access" aria-label="Connection controls">
+          <h2>Slack access</h2>
+          <p>{{ 'Enabled for the Slack agent.' if enabled else 'Paused. Enable access to use this server in Slack.' }}</p>
+          <div class="custom-mcp-actions">
+            <form method="post" action="{{ url_for('custom_mcp_access', key=remote.key, action='pause' if enabled else 'allow') }}">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button class="button primary" type="submit">{{ 'Pause access' if enabled else 'Enable in Slack' }}</button>
+            </form>
+            <a class="button" href="{{ url_for('custom_mcp_setup', server=remote.name, remote=remote.index) }}">Reconnect</a>
+            <form method="post" action="{{ url_for('custom_mcp_access', key=remote.key, action='disconnect') }}">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button class="button" type="submit">Disconnect</button>
+            </form>
+          </div>
+        </section>
+      {% endif %}
+    {% endif %}
+  </div>
+</main>
+{% endblock %}

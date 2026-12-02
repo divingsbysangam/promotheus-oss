@@ -9,7 +9,7 @@
     <section class="connection" id="{{ key }}" aria-labelledby="{{ key }}-title">
       <div class="connection-row">
         <div class="provider">
-          <span class="provider-mark {{ key }}" aria-hidden="true">{{ provider.mark }}</span>
+          {{ provider_icon(key) }}
           <div>
             <h2 id="{{ key }}-title">{{ provider.name }}</h2>
             <p>{{ state.account or provider.description }}</p>

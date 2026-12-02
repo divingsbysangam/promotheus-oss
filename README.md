@@ -119,6 +119,18 @@ or a provider subscription. Their setup screens link to the relevant guidance.
 [Cora CLI](https://help.cora.computer/en/articles/16194141-using-the-cora-cli) ·
 [Google Photos on Composio](https://docs.composio.dev/toolkits/googlephotos)
 
+## Use the OpenAI managed runtime
+
+Set `OPENAI_AGENT_RUNTIME=managed` with an OpenAI project credential authorized to use the
+[Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview).
+Private Slack threads use durable sessions. Promotheus discovers enabled MCP tools as needed and
+carries out approved calls with your connections. Chat and saved routines use the same worker.
+
+Open **Memory** to add, correct, or forget durable preferences. Ask about earlier work in a fresh
+private DM to find relevant Slack threads. **Usage → Managed runs** shows recent requests and
+routine deliveries. The application stores queued messages and saved results in its encrypted
+SQLite state. Keep one service instance on its persistent disk.
+
 ## Deploy on Render
 
 Fork this repo and point a Render Blueprint at [render.yaml](render.yaml).
