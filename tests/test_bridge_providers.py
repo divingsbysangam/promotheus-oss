@@ -3,7 +3,8 @@ import os
 import unittest
 from unittest.mock import Mock, patch
 
-from promotheus import composio_photos, gemini_mcp
+from promotheus import composio_photos, gemini_mcp, spotify_mcp
+from promotheus.agent import requires_approval
 from promotheus.sources import SourceUnavailable
 
 
@@ -12,6 +13,29 @@ def response(body, status=200):
 
 
 class BridgeProviderTests(unittest.TestCase):
+    def test_spotify_appends_exact_items_and_does_not_read_response_content(self):
+        playlist = '3cEYpjA9oz9GiPac4AsH4n'
+        item = '512ojhOuo1ktJprKbVcKyQ'
+        http = Mock(status_code=201)
+        with (
+            patch.dict(os.environ, {'SPOTIFY_ACCESS_TOKEN': 'test-access-token'}),
+            patch('promotheus.spotify_mcp.requests.request') as request,
+        ):
+            request.return_value.__enter__.return_value = http
+            self.assertEqual(spotify_mcp.append_playlist_items(f'https://open.spotify.com/playlist/{playlist}?si=example',
+                [f'https://open.spotify.com/episode/{item}', f'spotify:episode:{item}']), {'added': 1})
+            request.assert_called_once()
+            self.assertEqual(request.call_args.args, ('POST', f'https://api.spotify.com/v1/playlists/{playlist}/items'))
+            self.assertEqual(request.call_args.kwargs['json'], {'uris': [f'spotify:episode:{item}']})
+            with self.assertRaisesRegex(SourceUnavailable, 'Spotify track or episode'):
+                spotify_mcp.append_playlist_items(playlist, ['https://open.spotify.com.invalid/episode/' + item])
+        http.json.assert_not_called()
+
+    def test_spotify_write_tool_requires_review(self):
+        tools = {tool.name: tool for tool in spotify_mcp.server._tool_manager.list_tools()}
+        self.assertTrue(requires_approval('spotify', tools['append_playlist_items']))
+        self.assertFalse(requires_approval('spotify', tools['check_spotify_connection']))
+
     def test_gemini_checks_the_model_without_generating_text(self):
         with patch('promotheus.gemini_mcp.requests.request', return_value=response({
             'supportedGenerationMethods': ['generateContent'],

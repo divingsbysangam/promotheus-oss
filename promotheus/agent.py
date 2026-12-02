@@ -132,6 +132,7 @@ class LocalProviderServer(MCPServerStdio):
             'cora': ('promotheus.cora_mcp', 'CORA_API_TOKEN'),
             'gemini': ('promotheus.gemini_mcp', 'GEMINI_API_KEY'),
             'googlephotos': ('promotheus.composio_photos', 'COMPOSIO_PHOTOS_CREDENTIAL'),
+            'spotify': ('promotheus.spotify_mcp', 'SPOTIFY_ACCESS_TOKEN'),
         }[key]
         super().__init__(
             name=key, cache_tools_list=True, client_session_timeout_seconds=max(23, SERVICES[key].tool_timeout),
@@ -558,7 +559,7 @@ class SlackAgent:
                 LOGGER.warning('Could not authorize %s MCP (%s)', key, type(token).__name__)
             elif key == 'cora':
                 servers.append(CoraServer(connections, rev, token))
-            elif key in {'gemini', 'googlephotos'}:
+            elif key in {'gemini', 'googlephotos', 'spotify'}:
                 servers.append(LocalProviderServer(connections, key, rev, token))
             elif key == 'github':
                 try:

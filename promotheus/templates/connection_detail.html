@@ -65,6 +65,11 @@
             <label for="google-client-secret">Google OAuth client secret</label>
             <input id="google-client-secret" type="password" name="client_secret" autocomplete="off" required>
           {% endif %}
+          {% if key == 'spotify' %}
+            {% if spotify_callback_uri %}<p>Add this redirect URI to your Spotify developer app <code>{{ spotify_callback_uri }}</code></p>{% endif %}
+            <label for="spotify-client-id">Spotify OAuth client ID</label>
+            <input id="spotify-client-id" name="client_id" autocomplete="off" required>
+          {% endif %}
           {% if account.api_token_url %}
             <label for="{{ key }}-api-token">
               {% if key == 'googlephotos' %}Composio API key
@@ -80,6 +85,14 @@
             {% else %}{{ 'Reconnect' if is_connected else ('Connect' if account.api_token_url else 'Sign in to') }} {{ provider_title }}{% endif %}
           </button>
         </form>
+        {% if key == 'spotify' %}
+          <form class="editor catalog-credential-form" method="post" enctype="multipart/form-data" action="{{ url_for('spotify_import') }}">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <label for="spotify-token">Spotify token JSON file</label>
+            <input id="spotify-token" name="spotify_token" type="file" accept=".json,application/json" required>
+            <button class="button" type="submit">Import Spotify token</button>
+          </form>
+        {% endif %}
       {% endif %}
       {% if is_connected and selected_account == key %}
         <form class="catalog-disconnect" method="post" action="{{ url_for('mcp_update', account=key, action='disconnect') }}">

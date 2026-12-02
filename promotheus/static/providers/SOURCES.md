@@ -19,5 +19,6 @@ The 128-pixel PNGs are rendered from official vectors or publisher-provided icon
 | `notion.png` | [Notion site icon](https://www.notion.com/front-static/shared/logos/block-sticker.svg) |
 | `slack.png` | [Slack media kit](https://slack.com/media-kit) |
 | `spiral.png` | [Spiral app icon](https://writewithspiral.com/apple-touch-icon.png) |
+| `spotify.png` | [Spotify design and branding assets](https://developer.spotify.com/documentation/design) |
 | `tavily.png` | [Tavily app icon](https://www.tavily.com/icon.svg) |
 | `todoist.png` | [Todoist’s publisher artwork on the App Store](https://apps.apple.com/us/app/todoist-to-do-list-calendar/id572688855) |

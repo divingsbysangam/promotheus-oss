@@ -119,6 +119,12 @@ or a provider subscription. Their setup screens link to the relevant guidance.
 [Cora CLI](https://help.cora.computer/en/articles/16194141-using-the-cora-cli) ·
 [Google Photos on Composio](https://docs.composio.dev/toolkits/googlephotos)
 
+In **Connections → Spotify**, import a PKCE token JSON file with `client_id`, `refresh_token`, and
+`scope`, or add the displayed redirect URI to your Spotify developer app and sign in with its client ID.
+Enable Spotify for Slack after connecting. The agent can verify connectivity and propose adding exact
+Spotify track or episode links to a playlist. Playlist changes require approval. The connection keeps
+Spotify response content outside the model. [Spotify OAuth setup](https://developer.spotify.com/documentation/web-api/tutorials/code-pkce-flow)
+
 ## Use the OpenAI managed runtime
 
 Set `OPENAI_AGENT_RUNTIME=managed` with an OpenAI project credential authorized to use the

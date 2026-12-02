@@ -50,7 +50,7 @@ class ConnectedTools:
         if not revision or expected_revision and revision != expected_revision:
             raise SourceUnavailable('That connection is unavailable or changed since the action was proposed.')
         token = await asyncio.to_thread(self.connections.access_token, provider, revision)
-        if provider in {'cora', 'gemini', 'googlephotos'}:
+        if provider in {'cora', 'gemini', 'googlephotos', 'spotify'}:
             remote = LocalProviderServer(self.connections, provider, revision, token)
         else:
             repos = None

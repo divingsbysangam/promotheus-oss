@@ -46,6 +46,8 @@ CATALOG = {entry.key: entry for entry in (
                  'Productivity'),
     CatalogEntry('notion', 'Notion', 'Find notes and work with pages and databases.',
                  'Productivity'),
+    CatalogEntry('spotify', 'Spotify', 'Add tracks and podcast episodes to your playlists.',
+                 'Productivity', auth='OAuth', docs_url='https://developer.spotify.com/dashboard'),
     CatalogEntry('spiral', 'Spiral', 'Draft and revise in your writing voice.',
                  'Writing and design'),
     CatalogEntry('cora', 'Cora', 'Find email, threads, briefs, and email todos.',

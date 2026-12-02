@@ -1,10 +1,14 @@
+import io
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
 
+from promotheus.config import Settings
 from promotheus.connections import ConnectionStore
+from promotheus.dashboard import create_dashboard
 from promotheus.mcp_connections import ACCOUNTS, MCPConnections, mcp_headers
 from promotheus.sources import SourceUnavailable
 from promotheus.state import State
@@ -35,6 +39,68 @@ class CatalogProvidersTests(unittest.TestCase):
         revision = self.mcp.snapshot()['monologue']
         self.assertEqual(self.mcp.access_token('monologue', revision), 'test-monologue-token')
         self.assertNotIn(b'test-monologue-token', self.path.read_bytes())
+
+    def test_spotify_signin_uses_pkce_without_a_client_secret(self):
+        provider = ACCOUNTS['spotify']
+        callback = 'https://app.example.com/agent/oauth/spotify/callback'
+        uri, nonce = self.mcp.start('spotify', callback, 'test-client')
+        query = parse_qs(urlsplit(uri).query)
+        self.assertEqual(query['code_challenge_method'], ['S256'])
+        self.assertNotIn('access_type', query)
+        with (
+            patch('promotheus.mcp_connections._post', return_value={
+                'access_token': 'spotify-test-access', 'refresh_token': 'spotify-test-refresh',
+                'expires_in': 3600, 'scope': ' '.join(provider.scopes),
+            }) as post,
+            patch('promotheus.spotify_mcp.validate_access') as validate,
+        ):
+            self.mcp.finish('spotify', nonce, 'spotify-test-code')
+        self.assertIn('code_verifier', post.call_args.kwargs['data'])
+        self.assertNotIn('client_secret', post.call_args.kwargs['data'])
+        validate.assert_called_once_with('spotify-test-access')
+
+    def test_spotify_import_checks_scopes_and_saves_rotated_credentials(self):
+        scopes = ' '.join(ACCOUNTS['spotify'].scopes)
+        raw = b'{"client_id":"testclient", "refresh_token":"spotify-original-refresh"}'
+        with (
+            patch('promotheus.mcp_connections._post', side_effect=[
+                {'access_token': 'read-only-test', 'scope': 'playlist-read-private'},
+                {'access_token': 'first-test-access', 'refresh_token': 'rotated-test-refresh', 'scope': scopes,
+                 'expires_in': 1},
+                {'access_token': 'refreshed-test-access', 'scope': scopes, 'expires_in': 3600},
+            ]) as post,
+            patch('promotheus.spotify_mcp.validate_access') as validate,
+        ):
+            with self.assertRaisesRegex(SourceUnavailable, 'playlist permissions'):
+                self.mcp.import_spotify(raw)
+            self.assertNotIn('spotify', self.mcp.connected())
+            self.mcp.import_spotify(raw)
+            validate.assert_called_once_with('first-test-access')
+            self.assertNotIn('spotify', self.mcp.snapshot())
+            self.mcp.set_access('spotify', True)
+            self.assertEqual(self.mcp.access_token('spotify', self.mcp.snapshot()['spotify']), 'refreshed-test-access')
+        self.assertEqual(post.call_args.kwargs['data'], {
+            'client_id': 'testclient', 'grant_type': 'refresh_token', 'refresh_token': 'rotated-test-refresh',
+        })
+        self.assertNotIn(b'rotated-test-refresh', self.path.read_bytes())
+
+    def test_spotify_upload_requires_dashboard_owner_and_csrf(self):
+        settings = replace(Settings.load(), state_db=self.path)
+        app = create_dashboard(settings, ConnectionStore(State(self.path), 'test'), 'test', secure=False,
+                               mcp=self.mcp, dashboard_url='https://app.example.com')
+        client = app.test_client()
+        endpoint = '/agent/accounts/spotify/import'
+        with patch.object(self.mcp, 'import_spotify') as connect:
+            self.assertEqual(client.post(endpoint).status_code, 400)
+            with client.session_transaction() as browser:
+                browser['csrf'] = 'test-csrf'
+            self.assertEqual(client.post(endpoint, data={'csrf': 'test-csrf'}).location, '/login')
+            with client.session_transaction() as browser:
+                browser['owner'] = True
+            response = client.post(endpoint, data={'csrf': 'test-csrf',
+                'spotify_token': (io.BytesIO(b'{"test":1}'), 'spotify-token.json')})
+        connect.assert_called_once_with(b'{"test":1}')
+        self.assertEqual(response.location, '/connections?tab=manage&account=spotify')
 
     def test_existing_google_grants_do_not_enable_new_services(self):
         self.mcp._save_credentials('google', {

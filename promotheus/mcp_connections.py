@@ -18,6 +18,7 @@ from .cora_mcp import run_cora
 from . import mcp_registry, mcp_registry_oauth
 from .routines import RoutineStore
 from .sources import SourceUnavailable
+from . import spotify_mcp
 from .memory import PersonalMemory
 from .managed_store import ManagedStore
 
@@ -67,6 +68,7 @@ SERVICES = {
     'tavily': Service('tavily', 'Tavily', 'https://mcp.tavily.com/mcp/', tool_timeout=60),
     'gemini': Service('gemini', 'Gemini', '', tool_timeout=40),
     'googlephotos': Service('googlephotos', 'Google Photos', '', tool_timeout=35),
+    'spotify': Service('spotify', 'Spotify', ''),
 }
 
 
@@ -82,6 +84,7 @@ class Account:
     api_token_label: str = 'API key'
     token_header: str = 'Authorization'
     token_prefix: str = 'Bearer '
+    pkce_public: bool = False
 
 
 ACCOUNTS = {
@@ -135,6 +138,8 @@ ACCOUNTS = {
     'gemini': Account('Gemini', api_token_url='https://aistudio.google.com/app/apikey'),
     'googlephotos': Account('Google Photos', api_token_url='https://dashboard.composio.dev/',
                             api_token_label='Composio project API key'),
+    'spotify': Account('Spotify', 'https://accounts.spotify.com/authorize', 'https://accounts.spotify.com/api/token',
+                       spotify_mcp.SCOPES, pkce_public=True),
 }
 
 
@@ -510,11 +515,13 @@ class MCPConnections:
                 'scope': ' '.join(provider.scopes), 'token_endpoint_auth_method': 'client_secret_post',
             })
             client_id, client_secret = registration.get('client_id'), registration.get('client_secret')
-        elif not client_id and not client_secret:
+        elif account == 'google' and not client_id and not client_secret:
             client_id, client_secret = self.google_client() or ('', '')
-        if not client_id or not client_secret:
+        if not client_id or (not provider.pkce_public and not client_secret):
             if provider.register:
                 raise SourceUnavailable(f'{provider.name} did not return usable OAuth registration credentials.')
+            if provider.pkce_public:
+                raise SourceUnavailable(f'Enter the OAuth client ID from the {provider.name} developer dashboard.')
             raise SourceUnavailable('Enter the OAuth client ID and secret from Google’s personal-mode setup.')
         if account == 'google':
             previous = self._credentials('google') or {}
@@ -531,7 +538,7 @@ class MCPConnections:
                       response_type='code', state=state, code_challenge=challenge, code_challenge_method='S256')
         if provider.resource:
             params['resource'] = provider.resource
-        else:
+        elif account == 'google':
             params.update(access_type='offline', prompt='consent', include_granted_scopes='true')
         return provider.authorize + '?' + urlencode(params), state
 
@@ -542,7 +549,34 @@ class MCPConnections:
         provider = ACCOUNTS[account]
         tokens = self._exchange(provider, pending, grant_type='authorization_code', code=code,
                                 code_verifier=pending['verifier'], redirect_uri=pending['redirect_uri'])
+        if account == 'spotify':
+            self._save_spotify(tokens)
+            return
         self._save_credentials(account, tokens)
+
+    def import_spotify(self, raw: bytes) -> None:
+        if len(raw) > spotify_mcp.MAX_CREDENTIAL_BYTES:
+            raise SourceUnavailable('Choose a Spotify token JSON file smaller than 16 KB.')
+        try:
+            document = json.loads(raw)
+            client_id = document['client_id']
+            refresh_token = document['refresh_token']
+            scope = document.get('scope', '')
+        except (TypeError, KeyError, ValueError, AttributeError, RecursionError):
+            raise SourceUnavailable('Choose a Spotify token JSON file with a client ID and refresh token.') from None
+        if not (isinstance(client_id, str) and 1 <= len(client_id) <= 128 and client_id.isalnum()
+                and isinstance(refresh_token, str) and 1 <= len(refresh_token) <= 8192
+                and all(33 <= ord(character) <= 126 for character in refresh_token) and isinstance(scope, str)):
+            raise SourceUnavailable('The Spotify token file contains invalid OAuth credentials.')
+        credentials = {'client_id': client_id, 'refresh_token': refresh_token, 'scopes': scope.split()}
+        tokens = self._exchange(ACCOUNTS['spotify'], credentials, grant_type='refresh_token', refresh_token=refresh_token)
+        self._save_spotify(tokens)
+
+    def _save_spotify(self, tokens: dict) -> None:
+        if not tokens['refresh_token'] or not set(spotify_mcp.SCOPES).issubset(tokens['scopes']):
+            raise SourceUnavailable('Reconnect Spotify and grant the requested playlist permissions.')
+        spotify_mcp.validate_access(tokens['access_token'])
+        self._save_credentials('spotify', tokens)
 
     def connect_cora(self, token: str) -> None:
         if not token or len(token) > 4096 or any(char.isspace() for char in token):
@@ -581,7 +615,9 @@ class MCPConnections:
 
     @staticmethod
     def _exchange(provider: Account, credentials: dict, **grant) -> dict:
-        keys = {key: credentials[key] for key in ('client_id', 'client_secret')}
+        keys = {'client_id': credentials['client_id']}
+        if not provider.pkce_public:
+            keys['client_secret'] = credentials['client_secret']
         if provider.resource:
             grant['resource'] = provider.resource
         data = _post(provider.token, data={**keys, **grant}, headers={'Accept': 'application/json'})

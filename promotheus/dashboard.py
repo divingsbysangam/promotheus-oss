@@ -23,6 +23,7 @@ from .google_login import GoogleLogin
 from .mcp_connections import ACCOUNTS, SERVICES, MCPConnections
 from .routines import AgentRoutine, MORNING_BRIEF, SAVED_ROUTINES
 from .sources import SourceUnavailable
+from .spotify_mcp import MAX_CREDENTIAL_BYTES
 from .state import State
 from .usage import PERIODS, usage_report
 
@@ -52,6 +53,8 @@ def create_dashboard(
     def protect():
         if request.endpoint in {"static", "health"}:
             return None
+        if request.endpoint == "spotify_import":
+            request.max_content_length = MAX_CREDENTIAL_BYTES + 4096
         g.google_subject = google_login.subject() if google_login else None
         g.owner = bool(session.get("owner")) and (
             g.google_subject is None or session.get("owner_subject") == g.google_subject
@@ -216,6 +219,8 @@ def create_dashboard(
             catalog=cards, view=view, selected_account=selected_account,
             selected_setup_account=(account_info.setup_account or account_info.key) if account_info else None,
             callback_uri=(g.dashboard_origin + url_for("mcp_callback", account="google")) if g.dashboard_origin else "",
+            spotify_callback_uri=(g.dashboard_origin + url_for("mcp_callback", account="spotify"))
+            if g.dashboard_origin and selected_account == "spotify" else "",
             google_setup=connected is not None and "google" in connected and not g.google_subject and g.dashboard_origin,
             github=github,
             github_attention=github_attention,
@@ -758,6 +763,20 @@ def create_dashboard(
         except SourceUnavailable as error:
             flash(str(error), "error")
         return manage("googlephotos")
+
+    @app.post("/agent/accounts/spotify/import")
+    def spotify_import():
+        if mcp is None:
+            abort(404)
+        credential_file = request.files.get("spotify_token")
+        try:
+            if not credential_file or not credential_file.filename:
+                raise SourceUnavailable("Choose your Spotify token JSON file.")
+            mcp.import_spotify(credential_file.stream.read(MAX_CREDENTIAL_BYTES + 1))
+            flash("Spotify connected. Enable it to use it in Slack.", "success")
+        except SourceUnavailable as error:
+            flash(str(error), "error")
+        return manage("spotify")
 
     @app.get("/agent/oauth/<account>/callback")
     def mcp_callback(account):
