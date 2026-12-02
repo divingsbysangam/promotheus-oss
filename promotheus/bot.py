@@ -350,9 +350,10 @@ def post_timed_routine_links(client: WebClient, agent: SlackAgent, now: datetime
             continue
         local = now.astimezone(ZoneInfo(routine.timezone))
         day = local.date()
+        due = datetime.combine(day, time.fromisoformat(config['at']), local.tzinfo)
         key = f'delivery:{day.isoformat()}'
         kind = f'agent_routine:{routine.id}'
-        if (day.weekday() not in routine.days or local.time() < time.fromisoformat(config['at'])
+        if (day.weekday() not in routine.days or not due <= local < due + timedelta(minutes=1)
                 or connections.state.contains(kind, key)):
             continue
         channel = routine.destination

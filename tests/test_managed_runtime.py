@@ -66,6 +66,8 @@ class ManagedQueueTests(Fixture, TestCase):
             b'<section id="d-2026-12-02"><section id="research"></section></section>'
             b'<section id="d-2026-12-01"><section id="recap"></section></section>')) as fetch:
             post_timed_routine_links(slack, self.agent, wednesday - timedelta(seconds=1))
+            post_timed_routine_links(slack, self.agent, wednesday + timedelta(minutes=1))
+            post_timed_routine_links(slack, self.agent, wednesday + timedelta(hours=15))
             fetch.assert_not_called()
             post_timed_routine_links(slack, self.agent, wednesday)
             post_timed_routine_links(slack, self.restart(), wednesday + timedelta(seconds=15))
