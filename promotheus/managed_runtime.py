@@ -12,12 +12,13 @@ from openai import APIConnectionError, APIStatusError, AsyncOpenAI, NotFoundErro
 from .agent import AgentReply, INSTRUCTIONS, escape_text, slack_reply
 from .managed_tools import TOOLS as CONNECTION_TOOLS, ConnectedTools, function
 from .memory import normalize_preference, recall_past_work
+from .pages_hub import PagesHub
 from .progress import progress
 from .render_openai import openai_bearer
 from .research import research_answer
 from .routines import AgentRoutine, MORNING_BRIEF
 from .sources import SourceUnavailable
-from .usage import meter_usage
+from .usage import meter_usage, track_connection
 
 
 LOGGER = logging.getLogger(__name__)
@@ -35,6 +36,12 @@ CHAT_TOOLS = [
     *ROUTINE_TOOLS,
 ]
 TERMINAL_TURNS = {'completed', 'failed', 'cancelled'}
+PAGES_TOOLS = [
+    function('stage_pages_brief', 'Validate and stage one brief in the original hub inbox. Pass JSON with source, slug, date (the current routine date), title, one_thing, and items. Each item has title and public http(s) url, plus optional byline, when, tag, short summary, points (array of What, Detail, Why it matters, optional Next), and topics (array). Use an empty items array for a quiet brief. Stage all briefs before publishing.',
+             brief='string'),
+    function('publish_pages_hub', 'Rebuild and publish the complete Cloudflare Pages hub from the staged briefs. Call once at the end, after Notion writes. Supply a JSON object mapping slugs from this run to their confirmed Notion row URLs, or {} if none. Returns the live deployment and visible sections.',
+             notion_links='string'),
+]
 
 
 def _key(*parts: str) -> str:
@@ -90,6 +97,8 @@ class ManagedRuntime:
         self.unattended = bool(self.data.get('scheduled') and self.data.get('routine')
                                and agent.settings.scheduled_automation_writes)
         self.tools = ConnectedTools(agent.connections, self.data['connections'], unattended=self.unattended)
+        self.pages_hub = (PagesHub.configured(agent.settings, self.data['routine']['id'])
+                          if self.unattended and 'cloudflare' in self.data['connections'] else None)
 
     async def execute(self) -> AgentReply | None:
         if self.data['kind'] not in {'brief', 'brief_manual'} and not self.agent.connections.enabled():
@@ -165,7 +174,10 @@ class ManagedRuntime:
                     instructions += ' The scheduler handles the timed Slack link post.'
             else:
                 instructions += 'This is a read-only run. Draft results and report planned writes.'
-            tools = CONNECTION_TOOLS
+            tools = [*CONNECTION_TOOLS, *PAGES_TOOLS] if self.pages_hub else CONNECTION_TOOLS
+            if self.pages_hub:
+                instructions += (' Use stage_pages_brief and publish_pages_hub for the configured hub. '
+                                 'Publish after the Notion writes so archive links point at the matching rows.')
         timezone = self.agent.settings.timezone.key
         return {'model': self.agent.settings.openai_managed_model,
                 'instructions': f'{instructions}\nOwner timezone: {timezone}.', 'tools': tools}
@@ -290,6 +302,13 @@ class ManagedRuntime:
             return AgentReply('Preference updated.' if result['preference'] else 'Preference forgotten.')
         return AgentReply('The approved action completed.')
 
+    def _check_scheduled_window(self):
+        current = self.agent.connections.routines.get(self.data['routine']['id'])
+        if (not current or current.paused or current.revision != self.data['routine']['revision']
+                or current.window(datetime.now(self.agent.settings.timezone)) !=
+                (datetime.fromisoformat(self.data['day']).date(), True)):
+            raise SourceUnavailable('The automation changed or its scheduled window closed.')
+
     async def _dispatch(self, name: str, args: dict, approved: dict | None) -> dict:
         connections = self.agent.connections
         if approved and (name != approved['name'] or args != approved['args']):
@@ -302,16 +321,32 @@ class ManagedRuntime:
             provider, tool = args['provider'], args['tool']
 
             def claim_write(params):
-                current = connections.routines.get(self.data['routine']['id'])
-                if (not current or current.paused or current.revision != self.data['routine']['revision']
-                        or current.window(datetime.now(self.agent.settings.timezone)) !=
-                        (datetime.fromisoformat(self.data['day']).date(), True)):
-                    raise SourceUnavailable('The automation changed or its scheduled window closed.')
+                self._check_scheduled_window()
                 effect = _key('scheduled-write', self.run.id, provider, tool, json.dumps(params, sort_keys=True))
                 return self.store.claim_call(self.run.session, effect)
 
             return await self.tools.invoke(provider, tool, args['arguments'], approved=approved,
                                            claim_write=claim_write if self.unattended else None)
+        if self.pages_hub and name in {'stage_pages_brief', 'publish_pages_hub'}:
+            self._check_scheduled_window()
+            revision = self.tools.access().get('cloudflare')
+            if not revision:
+                raise SourceUnavailable('The automation’s Cloudflare connection is unavailable.')
+            key = 'publish-pages-hub'
+            if name == 'stage_pages_brief':
+                if self.store.call(self.run.session, key):
+                    raise SourceUnavailable('This run already started publishing the staged briefs.')
+                return await asyncio.to_thread(self.pages_hub.stage, self.data['day'], args['brief'])
+            prior = self.store.call(self.run.session, key)
+            if prior and prior[0] == 'done':
+                return prior[1]
+            token = await asyncio.to_thread(connections.access_token, 'cloudflare', revision)
+            if not self.store.claim_call(self.run.session, key):
+                raise SourceUnavailable('This run already attempted to publish. Check the deployment before retrying.')
+            with track_connection(connections.state, 'cloudflare', 'publish_pages_hub'):
+                receipt = await self.pages_hub.publish(token, self.data['day'], args['notion_links'])
+            self.store.save_call(self.run.session, key, receipt)
+            return receipt
         if name == 'morning_brief' and self.data['kind'] in {'brief', 'brief_manual'}:
             saved = self.store.call(self.run.session, 'morning-report')
             if not saved:

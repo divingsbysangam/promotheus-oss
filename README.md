@@ -142,6 +142,16 @@ in their saved instructions, using their enabled connections. Private previews r
 An automation can also have a separate timed link post, which sends one Slack message per scheduled
 day and can check which report sections appeared on that day's publication page.
 
+To reuse a compatible static briefs hub generator, set `BRIEFS_HUB_SEED` to a
+private directory with `hub.py`, its static files and dependencies, `inbox/`,
+and `state/notion_urls.json`. Add a `promotheus.json` object with `routine`
+(the saved routine ID), `account` (the Cloudflare account ID), `project`, and
+`branch` (the project's production branch). The generator must accept
+`drop -` and `--slim DATE --out DIRECTORY --base-url URL`. Promotheus copies
+the seed to persistent storage beside `STATE_DB` and uses the scheduled
+routine's enabled Cloudflare OAuth connection to publish the whole build.
+Keep provider credentials and personal brief archives out of public source.
+
 ## Deploy on Render
 
 Fork this repo and point a Render Blueprint at [render.yaml](render.yaml).
