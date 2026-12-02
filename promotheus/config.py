@@ -38,6 +38,7 @@ class Settings:
     slack_workspace_url: str = "https://app.slack.com/client"
     openai_agent_runtime: str = 'sdk'
     openai_managed_model: str = 'gpt-6-astra'
+    scheduled_automation_writes: bool = False
 
     @classmethod
     def load(cls) -> "Settings":
@@ -71,6 +72,9 @@ class Settings:
         runtime = os.getenv('OPENAI_AGENT_RUNTIME', 'sdk').strip().lower()
         if runtime not in {'sdk', 'managed'}:
             raise ConfigError('OPENAI_AGENT_RUNTIME must be sdk or managed.')
+        automation_writes = os.getenv('SCHEDULED_AUTOMATION_WRITES', 'false').strip().lower()
+        if automation_writes not in {'true', 'false'}:
+            raise ConfigError('SCHEDULED_AUTOMATION_WRITES must be true or false.')
         identity_provider_id = os.getenv("OPENAI_IDENTITY_PROVIDER_ID", "").strip()
         service_account_id = os.getenv("OPENAI_SERVICE_ACCOUNT_ID", "").strip()
         identity_path = os.getenv("OPENAI_IDENTITY_TOKEN_FILE", "").strip()
@@ -112,6 +116,7 @@ class Settings:
             slack_workspace_url=workspace_url,
             openai_agent_runtime=runtime,
             openai_managed_model=os.getenv('OPENAI_MANAGED_MODEL', 'gpt-6-astra').strip(),
+            scheduled_automation_writes=automation_writes == 'true',
         )
 
     @property

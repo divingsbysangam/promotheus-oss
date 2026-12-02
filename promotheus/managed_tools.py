@@ -20,7 +20,7 @@ def function(name: str, description: str, /, **parameters) -> dict:
 TOOLS = [
     function('list_connections', 'List enabled apps and the IDs to use with discover_tools.'),
     function('discover_tools', 'List connected tools and their exact argument schemas. Pass an enabled connection ID.', provider='string'),
-    function('call_connected_tool', 'Invoke a discovered tool. Use its exact arguments as a JSON string. Writes wait for owner approval.',
+    function('call_connected_tool', 'Invoke a discovered tool. Use its exact arguments as a JSON string. The current run determines whether a write is authorized.',
              provider='string', tool='string', arguments='string'),
 ]
 
@@ -30,8 +30,8 @@ def _needs_review(provider: str, tool) -> bool:
 
 
 class ConnectedTools:
-    def __init__(self, connections, allowed: list[str] | None):
-        self.connections, self.allowed = connections, allowed
+    def __init__(self, connections, allowed: list[str] | None, *, unattended: bool = False):
+        self.connections, self.allowed, self.unattended = connections, allowed, unattended
 
     def access(self) -> dict[str, str]:
         if not self.connections.enabled():
@@ -70,9 +70,10 @@ class ConnectedTools:
             tools = await server.list_tools()
             return {'tools': [{'name': tool.name, 'description': (tool.description or '')[:600],
                                'arguments': tool.input_schema, 'requires_approval': _needs_review(provider, tool)}
-                              for tool in tools if self.allowed is None or not _needs_review(provider, tool)]}
+                              for tool in tools if self.allowed is None or self.unattended or not _needs_review(provider, tool)]}
 
-    async def invoke(self, provider: str, name: str, arguments: str, *, approved: dict | None = None) -> dict:
+    async def invoke(self, provider: str, name: str, arguments: str, *, approved: dict | None = None,
+                     claim_write=None) -> dict:
         try:
             params = json.loads(arguments)
         except (ValueError, TypeError):
@@ -84,9 +85,12 @@ class ConnectedTools:
             if descriptor is None:
                 raise SourceUnavailable('The requested tool is unavailable. Discover the current tools and try again.')
             if _needs_review(provider, descriptor) and approved is None:
-                if self.allowed is not None:
-                    raise SourceUnavailable('Saved routines can read connected apps and prepare drafts. Writes need a separate owner request.')
-                return {'approval': {'revision': revision}}
+                if self.allowed is None:
+                    return {'approval': {'revision': revision}}
+                if not self.unattended or claim_write is None:
+                    raise SourceUnavailable('Private previews can read connected apps and prepare drafts.')
+                if not claim_write(params):
+                    raise SourceUnavailable('This automation already attempted the same change. Check its prior result before retrying.')
             if approved and approved.get('google'):
                 form = approved['google']
                 result = await server.google_call(name, params, review=form)
@@ -96,7 +100,7 @@ class ConnectedTools:
                 result = await server.call_tool(name, params)
                 if getattr(server, 'form', None):
                     if self.allowed is not None:
-                        raise SourceUnavailable('The provider requested approval during a read-only run.')
+                        raise SourceUnavailable('The connected provider requires interactive confirmation for this operation.')
                     return {'approval': {'revision': revision, 'google': server.form}}
             if result.is_error:
                 return {'error': 'The connected app returned an error.', 'details': self._content(result)}

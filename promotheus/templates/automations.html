@@ -61,6 +61,7 @@
           <dl>
             <div><dt>Schedule</dt><dd>{{ schedule(automation) }}</dd></div>
             <div><dt>Destination</dt><dd>{{ automation.destination }}</dd></div>
+            {% if definition and definition.delivery %}<div><dt>Timed link post</dt><dd>{{ definition.delivery.at }} ({{ definition.timezone }})</dd></div>{% endif %}
             <div><dt>Successful deliveries</dt><dd>{{ automation.usage }}</dd></div>
             <div><dt>Last run</dt><dd>{{ automation.last_run or 'No runs yet' }}</dd></div>
             {% if automation.owner %}<div><dt>Owner</dt><dd>{{ automation.owner }}</dd></div>{% endif %}

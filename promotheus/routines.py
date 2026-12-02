@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .brief import build_brief
 from .config import Settings
 from .connections import ConnectionStore
+from .routine_delivery import normalize_delivery
 from .sources import SourceUnavailable
 
 
@@ -46,6 +47,7 @@ class AgentRoutine:
     destination: str
     paused: bool = False
     connections: tuple[str, ...] = ()
+    delivery: dict | None = None
 
     def window(self, now: datetime) -> tuple[date, bool]:
         zone = ZoneInfo(self.timezone)
@@ -58,7 +60,8 @@ class AgentRoutine:
 
     @classmethod
     def draft(cls, *, name: str, instructions: str, days: list[int], start: str, deadline: str,
-              timezone: str, destination: str, current: AgentRoutine | None = None) -> AgentRoutine:
+              timezone: str, destination: str, current: AgentRoutine | None = None,
+              delivery: dict | None = None) -> AgentRoutine:
         name, instructions, destination = name.strip(), instructions.strip(), destination.strip()
         try:
             ZoneInfo(timezone)
@@ -76,9 +79,11 @@ class AgentRoutine:
             raise SourceUnavailable('Supply at least one day. Monday is 0 and Sunday is 6.')
         if destination != 'dm' and not re.fullmatch(r'[CG][A-Z0-9]{6,31}', destination):
             raise SourceUnavailable('Choose your DM or provide the Slack channel ID, such as C0123456789.')
+        delivery = current.delivery if delivery is None and current else delivery
+        timed_post = normalize_delivery(delivery, start, deadline) if delivery else None
         return cls(current.id if current else secrets.token_hex(12), secrets.token_hex(12),
                    name, instructions, tuple(sorted(set(days))), start, deadline,
-                   timezone, destination, current.paused if current else False)
+                   timezone, destination, current.paused if current else False, delivery=timed_post)
 
     def schedule(self) -> str:
         days = 'Every day' if self.days == tuple(range(7)) else ', '.join(day_abbr[day] for day in self.days)

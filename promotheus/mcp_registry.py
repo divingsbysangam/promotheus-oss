@@ -99,8 +99,9 @@ class PublicTransport(httpx2.HTTPTransport):
             request.url = original
 
 
-def fetch(url: str, method: str = 'GET', *, limit: int = 256 * 1024, headers_only: bool = False, **kwargs):
-    """Read bounded JSON from a public HTTPS origin without following redirects."""
+def fetch(url: str, method: str = 'GET', *, limit: int = 256 * 1024, headers_only: bool = False,
+          raw_body: bool = False, **kwargs):
+    """Read a bounded response from a public HTTPS origin without following redirects."""
     with httpx2.Client(transport=PublicTransport(url), follow_redirects=False, trust_env=False,
                        timeout=httpx2.Timeout(8), headers={'Accept': 'application/json'}) as client:
         with client.stream(method, url, **kwargs) as response:
@@ -111,6 +112,8 @@ def fetch(url: str, method: str = 'GET', *, limit: int = 256 * 1024, headers_onl
                 if len(body) + len(chunk) > limit:
                     raise ValueError('Response too large')
                 body.extend(chunk)
+            if raw_body:
+                return response.status_code, response.headers, bytes(body)
             return response.status_code, response.headers, json.loads(body) if body else None
 
 

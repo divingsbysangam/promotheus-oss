@@ -35,6 +35,21 @@
         <input name="destination" value="{{ routine.destination if routine else 'dm' }}" aria-describedby="destination-hint" required>
       </label>
       <p id="destination-hint">Enter dm or a Slack channel ID where Promotheus can post.</p>
+      {% set delivery = routine.delivery if routine and routine.delivery else {} %}
+      {% set weekly_link = delivery.get('weekly_links', {}) | dictsort | first | default(('', ''), true) %}
+      <fieldset>
+        <legend>Timed link post</legend>
+        <label>Post time <input name="delivery_time" type="time" value="{{ delivery.get('at', '') }}"></label>
+        <label>Publication URL <input name="delivery_url" type="url" value="{{ delivery.get('url', '') }}"></label>
+        <label>Weekly link <input name="delivery_weekly_url" type="url" value="{{ weekly_link[1] }}"></label>
+        <label>Weekly link day
+          <select name="delivery_weekly_day">
+            {% for label in ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday') %}
+              <option value="{{ loop.index0 }}" {% if weekly_link[0] == loop.index0 | string %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </label>
+      </fieldset>
       <button class="button primary" type="submit">Save routine</button>
     </form>
   </div>

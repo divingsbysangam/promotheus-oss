@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from dataclasses import asdict, replace
 from datetime import datetime, time, timedelta
 import json
 from pathlib import Path
@@ -14,13 +15,14 @@ from slack_sdk import WebClient
 from slack_sdk.web.slack_response import SlackResponse
 
 from promotheus.agent import AgentReply, SlackAgent
-from promotheus.bot import create_app, enqueue_managed_schedules, managed_tick
+from promotheus.bot import create_app, enqueue_managed_schedules, managed_tick, post_timed_routine_links
 from promotheus.config import Settings
 from promotheus.connections import ConnectionStore
 from promotheus.dashboard import create_dashboard
 from promotheus.managed_runtime import ManagedRuntime, enqueue_chat, enqueue_routine
 from promotheus.managed_tools import ConnectedTools
 from promotheus.mcp_connections import MCPConnections
+from promotheus.routines import AgentRoutine
 from promotheus.sources import SourceUnavailable
 from promotheus.state import State
 
@@ -50,6 +52,30 @@ class Fixture:
 
 
 class ManagedQueueTests(Fixture, TestCase):
+    def test_timed_post_checks_same_day_sections_and_sends_once(self):
+        routine = AgentRoutine.draft(name='Research', instructions='Prepare briefs', days=list(range(7)),
+            start='05:00', deadline='07:00', timezone='Asia/Kolkata', destination='CTEST123',
+            delivery={'at': '07:38', 'url': 'https://briefs.example.com/',
+                      'weekly_links': {'2': 'https://tracker.example.com/'},
+                      'sections': {'research': [2], 'recap': [2], 'shelfer': [0, 4]}})
+        self.mcp.routines.save(routine, None)
+        slack = Mock(spec=WebClient)
+        slack.chat_postMessage.return_value = {'ts': '10.1'}
+        wednesday = datetime(2026, 12, 2, 7, 38, tzinfo=ZoneInfo('Asia/Kolkata'))
+        with patch('promotheus.routine_delivery.fetch', return_value=(200, {},
+            b'<section id="d-2026-12-02"><section id="research"></section></section>'
+            b'<section id="d-2026-12-01"><section id="recap"></section></section>')) as fetch:
+            post_timed_routine_links(slack, self.agent, wednesday - timedelta(seconds=1))
+            fetch.assert_not_called()
+            post_timed_routine_links(slack, self.agent, wednesday)
+            post_timed_routine_links(slack, self.restart(), wednesday + timedelta(seconds=15))
+        fetch.assert_called_once()
+        slack.chat_postMessage.assert_called_once()
+        self.assertEqual(slack.chat_postMessage.call_args.kwargs['channel'], 'CTEST123')
+        self.assertEqual(slack.chat_postMessage.call_args.kwargs['text'],
+            '<https://briefs.example.com/|Daily briefs> · <https://tracker.example.com/|Post tracker> · missing: recap')
+        self.assertEqual(self.mcp.routines.history(routine.id)[0][1], 'sent')
+
     def test_slack_ack_follows_durable_private_queue_and_deduplicates(self):
         client = WebClient(token='xoxb-example')
         auth = SlackResponse(client=client, http_verb='POST', api_url='https://slack.com/api/auth.test', req_args={},
@@ -132,6 +158,40 @@ class ManagedQueueTests(Fixture, TestCase):
 
 
 class ManagedApprovalTests(Fixture, IsolatedAsyncioTestCase):
+    async def test_scheduled_writes_execute_once_without_chat_approval(self):
+        self.settings = replace(self.settings, scheduled_automation_writes=True)
+        self.agent = self.restart()
+        now = datetime(2026, 12, 2, 6, 0, tzinfo=ZoneInfo('Asia/Kolkata'))
+        routine = replace(AgentRoutine.draft(name='Research', instructions='Sync my report', days=list(range(7)),
+            start='05:00', deadline='07:00', timezone='Asia/Kolkata', destination='dm'), connections=('notion',))
+        self.mcp.routines.save(routine, None)
+        enqueue_routine(self.agent, routine.id, now.date().isoformat(), scheduled=True, day=now.date().isoformat())
+        run = self.store.next()
+        self.store.started(run, 'SESSION', remember=False)
+        runtime = ManagedRuntime(self.agent, self.store.get(run.id))
+        server = AsyncMock()
+        server.form = {}
+        server.list_tools.return_value = [SimpleNamespace(name='create', annotations=None)]
+        server.call_tool.return_value = SimpleNamespace(is_error=False, structured_content={'ok': True})
+
+        @asynccontextmanager
+        async def connection(provider, expected_revision=None):
+            self.assertEqual(provider, 'notion')
+            yield server, 'connection-revision'
+
+        args = {'provider': 'notion', 'tool': 'create', 'arguments': '{"report":"fixture"}'}
+        with (patch.object(runtime.tools, 'server', side_effect=connection),
+              patch('promotheus.managed_runtime.datetime', wraps=datetime) as clock):
+            clock.now.return_value = now
+            self.assertEqual(await runtime._resolve_call('SESSION', 'FIRST', 'call_connected_tool', args),
+                             {'result': '{"ok": true}'})
+            self.assertIn('already attempted', (await runtime._resolve_call(
+                'SESSION', 'SECOND', 'call_connected_tool', args))['error'])
+            self.mcp.routines.pause(routine.id, True)
+            self.assertIn('changed', (await runtime._resolve_call('SESSION', 'THIRD', 'call_connected_tool',
+                {**args, 'arguments': '{"report":"new fixture"}'}))['error'])
+        server.call_tool.assert_awaited_once_with('create', {'report': 'fixture'})
+
     async def test_untrusted_custom_tool_annotations_cannot_bypass_review(self):
         tools = ConnectedTools(self.mcp, allowed=None)
         server = AsyncMock()

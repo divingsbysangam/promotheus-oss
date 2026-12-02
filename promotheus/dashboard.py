@@ -592,7 +592,8 @@ def create_dashboard(
             automations.append(entry)
             if item.id == routine:
                 automation = entry
-                history = [{"kind": "Private preview" if key.startswith("preview:") else "Scheduled",
+                history = [{"kind": "Private preview" if key.startswith("preview:") else
+                            "Timed link post" if key.startswith("delivery:") else "Scheduled",
                             "date": local_time(stamp), "status": status} for key, status, stamp in runs]
         return render_template("automations.html", automation=automation, automations=automations, history=history,
                                selected_routine=bool(routine), definition=selected, can_create=mcp is not None,
@@ -610,12 +611,24 @@ def create_dashboard(
             try:
                 if current and request.form.get("revision") != current.revision:
                     raise SourceUnavailable("This routine changed. Review its current settings before saving.")
+                delivery = None
+                if (at := request.form.get('delivery_time')) is not None:
+                    previous = current.delivery if current and current.delivery else {}
+                    weekly = request.form.get('delivery_weekly_url', '').strip()
+                    weekly_links = dict(previous.get('weekly_links', {}))
+                    if weekly_links:
+                        weekly_links.pop(min(weekly_links))
+                    if weekly:
+                        weekly_links[request.form.get('delivery_weekly_day', '2')] = weekly
+                    delivery = {'at': at, 'url': request.form.get('delivery_url', '').strip(),
+                                'weekly_links': weekly_links,
+                                'sections': previous.get('sections', {})} if at else {}
                 definition = AgentRoutine.draft(
                     name=request.form.get("name", ""), instructions=request.form.get("instructions", ""),
                     days=[int(day) for day in request.form.getlist("days") if day in "0123456" and len(day) == 1],
                     start=request.form.get("start", ""), deadline=request.form.get("deadline", ""),
                     timezone=request.form.get("timezone", ""), destination=request.form.get("destination", ""),
-                    current=current,
+                    current=current, delivery=delivery,
                 )
                 definition = replace(definition, connections=tuple(sorted(mcp.snapshot())))
                 mcp.routines.save(definition, current.revision if current else None)

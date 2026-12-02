@@ -1,10 +1,11 @@
 from dataclasses import asdict
 from contextlib import nullcontext
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 import logging
 import re
 from threading import Event, Lock, Thread
 from time import monotonic
+from zoneinfo import ZoneInfo
 
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
@@ -20,6 +21,7 @@ from .managed_pilot import PREFIX, answer_managed_pilot
 from .managed_runtime import advance_run, enqueue_chat, enqueue_routine
 from .progress import slack_progress
 from .research import research_answer
+from .routine_delivery import link_post
 from .routines import MORNING_BRIEF
 from .slack_text import escape_text
 from .sources import SourceUnavailable
@@ -338,6 +340,29 @@ def enqueue_managed_schedules(agent: SlackAgent, now: datetime) -> None:
             enqueue_routine(agent, routine.id, local_day.isoformat(), scheduled=True, day=local_day.isoformat())
 
 
+def post_timed_routine_links(client: WebClient, agent: SlackAgent, now: datetime) -> None:
+    connections = agent.connections
+    if not connections.enabled():
+        return
+    for routine in connections.routines.list():
+        config = routine.delivery
+        if routine.paused or not config:
+            continue
+        local = now.astimezone(ZoneInfo(routine.timezone))
+        day = local.date()
+        key = f'delivery:{day.isoformat()}'
+        kind = f'agent_routine:{routine.id}'
+        if (day.weekday() not in routine.days or local.time() < time.fromisoformat(config['at'])
+                or connections.state.contains(kind, key)):
+            continue
+        channel = routine.destination
+        if channel == 'dm':
+            channel = client.conversations_open(users=agent.settings.slack_user_id)['channel']['id']
+        text = link_post(config, day)
+        if connections.enabled() and connections.routines.claim(routine, key, scheduled=True):
+            _post_reserved(client, connections.state, kind, key, channel=channel, text=text)
+
+
 def _scheduled_run_valid(agent: SlackAgent, data: dict) -> bool:
     definition = data.get('routine')
     routine = agent.connections.routines.get(definition['id']) if definition else None
@@ -399,6 +424,12 @@ def managed_tick(client: WebClient, agent: SlackAgent, *, exclude: str = '') -> 
             return run.id
         if not _scheduled_run_valid(agent, data):
             store.finish(run.id, 'canceled')
+            return run.id
+        if data.get('scheduled') and (definition := data.get('routine')) and definition.get('delivery'):
+            routine = agent.connections.routines.get(definition['id'])
+            if routine and agent.connections.routines.claim(routine, data['delivery_key'], scheduled=True):
+                state.finish(kind, delivery, 'completed')
+            store.finish(run.id, 'completed')
             return run.id
         store.finish(run.id, 'posting')
         existing = state.delivery_status(kind, delivery)
@@ -495,7 +526,9 @@ def run_bot(
     def managed_schedules() -> None:
         while not stop.is_set():
             try:
-                enqueue_managed_schedules(agent, datetime.now(settings.timezone))
+                now = datetime.now(settings.timezone)
+                enqueue_managed_schedules(agent, now)
+                post_timed_routine_links(client, agent, now)
             except Exception as error:
                 LOGGER.warning('Could not queue managed schedules (%s)', type(error).__name__)
             stop.wait(15)

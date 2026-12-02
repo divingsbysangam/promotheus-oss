@@ -137,6 +137,11 @@ private DM to find relevant Slack threads. **Usage → Managed runs** shows rece
 routine deliveries. The application stores queued messages and saved results in its encrypted
 SQLite state. Keep one service instance on its persistent disk.
 
+Set `SCHEDULED_AUTOMATION_WRITES=true` to let managed scheduled routines carry out writes described
+in their saved instructions, using their enabled connections. Private previews remain read-only.
+An automation can also have a separate timed link post, which sends one Slack message per scheduled
+day and can check which report sections appeared on that day's publication page.
+
 ## Deploy on Render
 
 Fork this repo and point a Render Blueprint at [render.yaml](render.yaml).
