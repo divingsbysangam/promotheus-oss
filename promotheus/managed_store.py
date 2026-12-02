@@ -78,6 +78,11 @@ class ManagedStore:
                 ON CONFLICT(session,call) DO UPDATE SET status='started',result=NULL
                 WHERE managed_calls.status='approved' ''', (session, call)).rowcount == 1
 
+    def reviewed_call(self, run: Run) -> str | None:
+        with self.state.connect() as db:
+            row = db.execute('SELECT call FROM managed_run_reviews WHERE run=?', (run.id,)).fetchone()
+        return row[0] if row else None
+
     def request_review(self, run: Run, call: str, token: str, reply: dict) -> None:
         with self.state.connect() as db:
             db.execute('''INSERT INTO managed_calls VALUES (?,?,'review',?) ON CONFLICT(session,call)
@@ -96,6 +101,7 @@ class ManagedStore:
             if not db.execute("DELETE FROM mcp_pending WHERE purpose='approval' AND key=? AND expires>?",
                               (token, time())).rowcount:
                 return False
+            db.execute('INSERT OR REPLACE INTO managed_run_reviews VALUES (?,?)', (run.id, call))
             db.execute("UPDATE managed_runs SET status='running',updated_at=CURRENT_TIMESTAMP WHERE id=?", (run.id,))
             status = 'approved' if approved else 'done'
             result = details if approved else {'error': 'The owner declined this action.'}
@@ -120,6 +126,11 @@ class ManagedStore:
             db.execute('''INSERT INTO managed_calls VALUES (?,?,'done',?)
                 ON CONFLICT(session,call) DO UPDATE SET status='done',result=excluded.result''',
                        (session, call, self.pack(result)))
+
+    def mark_call_submitted(self, session: str, call: str) -> None:
+        with self.state.connect() as db:
+            db.execute("UPDATE managed_calls SET status='submitted' WHERE session=? AND call=? AND status='done'",
+                       (session, call))
 
     def history(self) -> list[tuple]:
         with self.state.connect() as db:

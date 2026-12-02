@@ -224,6 +224,9 @@ class MCPConnections:
                     session TEXT NOT NULL, call TEXT NOT NULL, status TEXT NOT NULL, result BLOB,
                     PRIMARY KEY(session,call)
                 );
+                CREATE TABLE IF NOT EXISTS managed_run_reviews (
+                    run TEXT PRIMARY KEY, call TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS mcp_pending (
                     purpose TEXT NOT NULL, key TEXT NOT NULL, secret BLOB NOT NULL, expires REAL NOT NULL,
                     PRIMARY KEY (purpose, key)

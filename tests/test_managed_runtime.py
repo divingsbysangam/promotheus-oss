@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, time, timedelta
+import json
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -171,6 +172,63 @@ class ManagedApprovalTests(Fixture, IsolatedAsyncioTestCase):
         self.assertEqual(self.mcp.memory.preferences(), [{'name': 'default repo', 'value': 'fixture/repo'}])
         one, two = sessions.events.create.await_args_list
         self.assertEqual(one.kwargs['idempotency_key'], two.kwargs['idempotency_key'])
+
+    async def test_approved_routine_is_saved_after_the_agent_turn_has_closed(self):
+        enqueue_chat(self.agent, self.dm(), 'Create the daily research routine')
+        run = self.store.next()
+        self.store.started(run, 'SESSION', remember=True)
+        self.store.attach_turn(run.id, 'TURN')
+        run = self.store.get(run.id)
+        sessions = SimpleNamespace(events=SimpleNamespace(create=AsyncMock()),
+                                   turns=SimpleNamespace(retrieve=AsyncMock(return_value=SimpleNamespace(status='completed'))))
+        definition = {'name': 'Daily research', 'instructions': 'Research and draft a daily report.',
+                      'days': list(range(7)), 'start': '05:00', 'deadline': '07:00',
+                      'timezone': 'Asia/Kolkata', 'destination': 'CTEST123'}
+        action = SimpleNamespace(name='propose_routine', arguments={'definition': json.dumps(definition)},
+                                 call_id='CALL', turn_id='TURN')
+        receipt = await ManagedRuntime(self.agent, run)._call(sessions, 'SESSION', action)
+        self.store.finish(run.id, 'approval')
+        self.assertEqual(self.mcp.routines.list(), [])
+        self.agent.decide(receipt.approval, True)
+
+        restarted = self.restart()
+        resumed = ManagedRuntime(restarted, self.store.get(run.id))
+        reply = await resumed._advance(sessions, 'SESSION')
+        self.assertIn('Saved *Daily research*', reply.text)
+        self.assertIn('/automations/', reply.text)
+        self.assertEqual(len(restarted.connections.routines.list()), 1)
+        self.assertEqual(await resumed._advance(sessions, 'SESSION'), reply)
+        self.assertEqual(len(restarted.connections.routines.list()), 1)
+        sessions.events.create.assert_not_awaited()
+
+        app = create_dashboard(self.settings, restarted.brief_connections, 'fixture-password', secure=False,
+                               mcp=restarted.connections, agent=restarted)
+        client = app.test_client()
+        with client.session_transaction() as session:
+            session['owner'] = True
+        page = client.get('/automations')
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(b'Daily research', page.data)
+
+    async def test_completed_turn_reads_past_first_page_of_tool_items(self):
+        enqueue_chat(self.agent, self.dm(), 'Research several sources')
+        run = self.store.next()
+        self.store.started(run, 'SESSION', remember=True)
+        self.store.attach_turn(run.id, 'TURN')
+
+        class PagedItems:
+            data = [SimpleNamespace(role='assistant', phase='commentary')] * 20
+
+            async def __aiter__(self):
+                for item in self.data:
+                    yield item
+                yield SimpleNamespace(role='assistant', phase='final', content=[SimpleNamespace(text='Final answer.')])
+
+        sessions = SimpleNamespace(turns=SimpleNamespace(
+            retrieve=AsyncMock(return_value=SimpleNamespace(status='completed')),
+            items=SimpleNamespace(list=AsyncMock(return_value=PagedItems()))))
+        runtime = ManagedRuntime(self.agent, self.store.get(run.id))
+        self.assertEqual(await runtime._advance(sessions, 'SESSION'), AgentReply('Final answer.'))
 
     async def test_restart_during_a_write_reports_uncertainty_without_reexecuting(self):
         enqueue_chat(self.agent, self.dm(), 'Run the reviewed mock write')

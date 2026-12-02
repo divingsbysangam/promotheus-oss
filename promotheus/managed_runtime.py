@@ -9,7 +9,7 @@ import logging
 
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI, NotFoundError
 
-from .agent import AgentReply, INSTRUCTIONS, slack_reply
+from .agent import AgentReply, INSTRUCTIONS, escape_text, slack_reply
 from .managed_tools import TOOLS as CONNECTION_TOOLS, ConnectedTools, function
 from .memory import normalize_preference, recall_past_work
 from .progress import progress
@@ -34,6 +34,7 @@ CHAT_TOOLS = [
     function('public_web_research', 'Research the original message when it is a standalone public request.'),
     *ROUTINE_TOOLS,
 ]
+TERMINAL_TURNS = {'completed', 'failed', 'cancelled'}
 
 
 def _key(*parts: str) -> str:
@@ -164,20 +165,28 @@ class ManagedRuntime:
                 return None
             self.store.attach_turn(run.id, turns[0].id)
             self.run = run = self.store.get(run.id)
-        current = await sessions.retrieve(session)
         turn = await sessions.turns.retrieve(run.turn, session_id=session)
+        call = self.store.reviewed_call(run) if turn.status in TERMINAL_TURNS else None
+        reviewed = self.store.call(session, call) if call else None
+        if reviewed and (turn.status != 'completed' or reviewed[0] != 'submitted'):
+            result = await self._resolve_call(session, call)
+            return result if result is None or isinstance(result, AgentReply) else self._review_receipt(result)
         if turn.status in {'failed', 'cancelled'}:
             raise SourceUnavailable(f'The managed turn {turn.status}.')
         if turn.status == 'completed':
-            items = await sessions.turns.items.list(run.turn, session_id=session, order='asc')
-            output = '\n'.join(''.join(part.text for part in item.content) for item in items.data
-                               if getattr(item, 'role', None) == 'assistant' and getattr(item, 'phase', None) != 'commentary')
             if self.data['kind'] in {'brief', 'brief_manual'}:
                 report = self.store.call(session, 'morning-report')
                 if not report:
                     raise SourceUnavailable('The managed turn did not produce the saved Morning brief.')
                 return AgentReply(report[1]['report'])
-            return AgentReply(slack_reply(output.strip()[:30000]) or 'The agent finished without a reply.')
+            items = await sessions.turns.items.list(run.turn, session_id=session, order='asc')
+            messages = [''.join(getattr(part, 'text', '') for part in item.content) async for item in items
+                        if getattr(item, 'role', None) == 'assistant' and getattr(item, 'phase', None) != 'commentary']
+            output = '\n'.join(messages).strip()
+            if not output and reviewed:
+                return self._review_receipt(reviewed[1])
+            return AgentReply(slack_reply(output[:30000]) or 'The agent finished without a reply.')
+        current = await sessions.retrieve(session)
         for action in current.required_actions:
             if action.type != 'function_call' or action.turn_id != run.turn:
                 continue
@@ -187,11 +196,32 @@ class ManagedRuntime:
         return None
 
     async def _call(self, sessions, session: str, action) -> AgentReply | None:
+        result = await self._resolve_call(session, action.call_id, action.name, action.arguments)
+        if result is None or isinstance(result, AgentReply):
+            return result
+        try:
+            await sessions.events.create(session, idempotency_key=_key('tool', session, action.call_id), events=[{
+                'type': 'agent.session.input.tool_result', 'turn_id': action.turn_id, 'call_id': action.call_id,
+                'success': 'error' not in result, 'output': json.dumps(result, ensure_ascii=False),
+                **({'error': result['error']} if 'error' in result else {}),
+            }])
+        except APIStatusError as error:
+            if error.status_code not in {400, 409} or self.store.reviewed_call(self.run) != action.call_id:
+                raise
+            turn = await sessions.turns.retrieve(action.turn_id, session_id=session)
+            if turn.status not in TERMINAL_TURNS:
+                raise
+            return self._review_receipt(result)
+        if self.store.reviewed_call(self.run) == action.call_id:
+            self.store.mark_call_submitted(session, action.call_id)
+        return None
+
+    async def _resolve_call(self, session: str, call: str, name: str = '', args: dict | None = None
+                            ) -> dict | AgentReply | None:
         run = self.run
-        name, args = action.name, action.arguments
-        cached = self.store.call(session, action.call_id)
-        if cached and cached[0] == 'done':
-            result = cached[1]
+        cached = self.store.call(session, call)
+        if cached and cached[0] in {'done', 'submitted'}:
+            return cached[1]
         elif cached and cached[0] == 'review':
             if self.agent.connections.pending('approval', cached[1]['token']):
                 return AgentReply(**cached[1]['reply'])
@@ -200,16 +230,20 @@ class ManagedRuntime:
             result = {'error': 'This write may already have run. Check the connected app before requesting it again.'}
         else:
             approved = cached[1] if cached else None
+            if args is None:
+                if not approved:
+                    return {'error': 'The approval record could not be recovered.'}
+                name, args = approved['name'], approved['args']
             progress('is checking your connected tools…')
             try:
-                if approved and not self.store.claim_call(session, action.call_id):
+                if approved and not self.store.claim_call(session, call):
                     return None
                 result = await self._dispatch(name, args, approved)
                 if approval := result.get('approval'):
                     if not self.chat:
                         result = {'error': 'This scheduled run requires a separate owner approval.'}
                     else:
-                        decision = {'run': run.id, 'session': session, 'turn': run.turn, 'call': action.call_id,
+                        decision = {'run': run.id, 'session': session, 'turn': run.turn, 'call': call,
                                     'name': name, 'args': args, **approval}
                         title = f'Review {name.replace("_", " ")}'
                         preview = args
@@ -220,20 +254,28 @@ class ManagedRuntime:
                         reply = self.agent._approval({'channel': self.data['channel'], 'thread': self.data['thread'],
                             'managed': decision}, title, detail, 86400)
                         token = reply.approval or reply.review_url.rsplit('/', 1)[-1]
-                        self.store.request_review(run, action.call_id, token, asdict(reply))
+                        self.store.request_review(run, call, token, asdict(reply))
                         return reply
             except (SourceUnavailable, TypeError, ValueError) as error:
                 result = {'error': str(error) if isinstance(error, SourceUnavailable) else 'The tool arguments are invalid.'}
             except Exception as error:
                 LOGGER.warning('Managed tool failed (%s)', type(error).__name__)
                 result = {'error': 'The connected tool failed. For a write, check the connected app before retrying.'}
-        self.store.save_call(session, action.call_id, result)
-        await sessions.events.create(session, idempotency_key=_key('tool', session, action.call_id), events=[{
-            'type': 'agent.session.input.tool_result', 'turn_id': action.turn_id, 'call_id': action.call_id,
-            'success': 'error' not in result, 'output': json.dumps(result, ensure_ascii=False),
-            **({'error': result['error']} if 'error' in result else {}),
-        }])
-        return None
+        self.store.save_call(session, call, result)
+        return result
+
+    def _review_receipt(self, result: dict) -> AgentReply:
+        if 'error' in result:
+            return AgentReply(escape_text(result['error']))
+        if result.get('id') and (routine := self.agent.connections.routines.get(result['id'])):
+            dashboard = self.agent.dashboard_url
+            link = f'\n<{dashboard}/automations/{routine.id}|Open in Automations>' if dashboard else ''
+            return AgentReply(f'Saved *{escape_text(routine.name)}*. {escape_text(routine.schedule())}.{link}')
+        if 'paused' in result:
+            return AgentReply('Routine paused.' if result['paused'] else 'Routine resumed.')
+        if 'preference' in result:
+            return AgentReply('Preference updated.' if result['preference'] else 'Preference forgotten.')
+        return AgentReply('The approved action completed.')
 
     async def _dispatch(self, name: str, args: dict, approved: dict | None) -> dict:
         connections = self.agent.connections
@@ -264,7 +306,7 @@ class ManagedRuntime:
             if not approved:
                 return {'approval': {'preference': True}}
             connections.memory.set_preference(preference, value)
-            return {'saved': True}
+            return {'saved': True, 'preference': bool(value)}
         if name == 'public_web_research':
             return {'answer': await asyncio.to_thread(research_answer, self.agent.settings, self.data['prompt'])}
         return self._routine_tool(name, args, approved)
